@@ -72,7 +72,9 @@ server in [server/operations.md](server/operations.md).
 1. Drain every inbound event without blocking (`try_recv`) and dispatch it
    (`dispatch.rs`). A `CreateSession` on a track whose sidecars are not yet in
    memory is held, with everything its connection sends after it, while a
-   blocking task loads them (`track_loads.rs`).
+   blocking task loads them (`track_loads.rs`). Dispatch runs inside a panic
+   boundary like each session's tick: a handler's panic drops that one
+   message. If the loop's task ends anyway the process exits (code 70).
 2. Once a second, drop connections whose heartbeat is stale (`lifecycle.rs`);
    every two seconds, broadcast `LobbyState`.
 3. Tick every session (`tick.rs`), each inside `catch_unwind` so one

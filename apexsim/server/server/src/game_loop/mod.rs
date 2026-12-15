@@ -25,12 +25,15 @@ use crate::data::{ConnectionId, PlayerId, PlayerInputData, SessionId};
 use crate::metrics::ServerMetrics;
 use crate::network::ServerMessage;
 use crate::server::ServerState;
-use crate::transport::{ConnectionInfo, TransportError, TransportLayer};
+use crate::transport::{ConnectionInfo, TransportError, TransportEvent, TransportLayer};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use tokio::sync::RwLock;
 use tokio::time::{interval, Duration};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Shared handles every game-loop phase needs. All locks are taken briefly
 /// inside the helpers/phases, never held across phases.
@@ -114,6 +117,34 @@ impl GameLoopCtx {
     }
 }
 
+/// A future run inside a panic boundary, the async form of the tick's
+/// `catch_unwind`: a panic while it is polled ends it with `Err` instead of
+/// unwinding through the game loop. tokio's locks do not poison, so a guard
+/// dropped by the unwind leaves its lock usable.
+struct CatchUnwind<F: Future>(Pin<Box<F>>);
+
+impl<F: Future> Future for CatchUnwind<F> {
+    type Output = std::thread::Result<F::Output>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let inner = self.get_mut().0.as_mut();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
+            Err(panic) => Poll::Ready(Err(panic)),
+        }
+    }
+}
+
+/// A caught panic's message.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
+
 /// Window over which the achieved tick rate is checked.
 const RATE_WINDOW_SECONDS: u64 = 5;
 
@@ -127,6 +158,7 @@ pub(crate) async fn run_game_loop(
     transport: Arc<RwLock<TransportLayer>>,
     tick_rate: u16,
     metrics: Arc<ServerMetrics>,
+    health: crate::health::HealthState,
 ) {
     // Take the inbound event receiver (TCP + handshake-bound UDP) out of the
     // transport once, so draining messages requires no transport lock at all.
@@ -180,6 +212,9 @@ pub(crate) async fn run_game_loop(
     loop {
         ticker.tick().await;
         let tick_start = std::time::Instant::now();
+        // `/health` answers 503 when this goes stale: a loop stuck on an
+        // await is as dead to the players as one that ended.
+        health.loop_ticked();
         tick_count += 1;
         if jitter_window_ticks > 0 {
             if let Some(last) = last_tick_start {
@@ -221,7 +256,25 @@ pub(crate) async fn run_game_loop(
         }
         for event in drained {
             if let Some(event) = track_loads.admit(&ctx, event).await {
-                dispatch::handle_event(&ctx, event, &mut player_inputs).await;
+                // Panic boundary, as around each session's tick: a handler
+                // that panics loses its one message, never the loop.
+                let connection_id = match &event {
+                    TransportEvent::Message(connection_id, _) => *connection_id,
+                    TransportEvent::Disconnected { connection_id, .. } => *connection_id,
+                };
+                let handled = CatchUnwind(Box::pin(dispatch::handle_event(
+                    &ctx,
+                    event,
+                    &mut player_inputs,
+                )))
+                .await;
+                if let Err(panic) = handled {
+                    error!(
+                        "Handling a message from connection {} panicked: {}; message dropped",
+                        connection_id,
+                        panic_message(&*panic)
+                    );
+                }
             }
         }
 

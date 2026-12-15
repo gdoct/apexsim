@@ -37,8 +37,17 @@ keep a hand-written C++ codec in step with `rmp_serde`. Protocol version 2
 | UDP 4939 | `PlayerInput` and `UdpHandshake` in; `TelemetryCompact`, `DriverFeedback`, `UdpHandshakeAck` and spectator frames out. |
 
 - **TCP framing**: `[u32 big-endian length][MessagePack body]`. The server
-  rejects a client frame over 1,000,000 bytes; the client accepts server
-  frames up to 4 MiB (`ApexTcpConnection::MaxFrameBytes`).
+  closes a connection whose frame is over 16 KiB before it has logged in,
+  or over 1,000,000 bytes after, on the length prefix alone; the client
+  accepts server frames up to 4 MiB (`ApexTcpConnection::MaxFrameBytes`).
+  A frame that does not decode counts as a violation (ten, like a pre-auth
+  message); only the first per connection is logged at warn.
+- **TCP connections**: at most 1024 open at once, 32 of them from one IP
+  address; past either the server closes the new one at once. A connection
+  has 10 s from its accept to finish the TLS handshake and have an
+  `Authenticate` accepted, or it is closed. After a failed accept (out of
+  descriptors) the acceptor pauses 100 ms. Constants at the top of
+  `transport.rs`.
 - **UDP**: one message per datagram, no framing. The client reads datagrams
   up to 64 KiB (`ApexUdpConnection::MaxDatagramBytes`); a full grid's
   telemetry frame is one datagram.
@@ -75,7 +84,13 @@ keep a hand-written C++ codec in step with `rmp_serde`. Protocol version 2
 
 1. Client opens TCP and sends `Authenticate { token, player_name,
    protocol_version, resume_token?, driver_id?, driver_key? }`. Anything
-   else before it is dropped and counted as a violation. `driver_id` is the
+   else before it is dropped and counted as a violation. One login per
+   connection: a second `Authenticate` on a logged-in connection is answered
+   with `Error` 409 and counted as a violation. `player_name` is cleaned
+   before anything sees it (`transport::sanitize_player_name`): control and
+   invisible formatting characters dropped, trimmed, cut to 32 characters,
+   `Driver` when nothing is left; the cleaned name is the one in the lobby,
+   the log and the ban check. `driver_id` is the
    driver profile's id (a UUID made when the player created the profile on
    their machine): the server knows the driver by it across connections, in
    grid references, stored qualifying lines and lap records
@@ -93,13 +108,16 @@ keep a hand-written C++ codec in step with `rmp_serde`. Protocol version 2
    checked in the transport, in order, so a join sent after it is seated
    under the id.
 2. Server checks the version (a mismatch, or an old client without the field,
-   gets an `AuthFailure` naming both) and the token (`[auth]`), checks the ban
-   list, and answers `AuthSuccess` with the `PlayerId`, a one-time
+   gets an `AuthFailure` naming both) and the token (`[auth]`, each configured
+   token compared in constant time), checks the ban list, and answers `AuthSuccess` with the `PlayerId`, a one-time
    `udp_token` and the `udp_port`, then puts the player in the lobby.
    `AuthSuccess.resume_token` is a secret the client presents as
    `Authenticate.resume_token` on a later connection to get the same
    `PlayerId` back (a still-open connection of that player is dropped); an
-   unknown token is a new player. A player holding a seat in a session is
+   unknown token is a new player. Five wrong tokens from one IP address,
+   each within 60 s of the last, lock that address out for 60 s: every
+   `Authenticate` from it gets `AuthFailure` ("too many failed logins")
+   until then, the right token included. A good login clears the count. A player holding a seat in a session is
    then sent `RejoinAvailable` ([sessions.md](sessions.md#reconnecting)).
 3. Client sends `UdpHandshake { token }` over UDP, sealed under `udp_key`,
    resending (with a higher `seq` each time) until it gets `UdpHandshakeAck`
@@ -107,9 +125,14 @@ keep a hand-written C++ codec in step with `rmp_serde`. Protocol version 2
    checks the seal under that connection's key, and only then binds the
    datagram's source address to the connection; a later handshake re-binds
    it. A client with no `udp_key` (an older server) does not start UDP.
-4. From then on a UDP datagram is looked up by its source address and
-   accepted when its seal verifies under that connection's key; datagrams
-   from an unbound address, or that fail the seal, are dropped. Telemetry
+4. From then on a UDP datagram is looked up by its source address and its
+   seal checked under that connection's key before its payload is decoded.
+   A datagram from an unbound address (or under another key) is decoded
+   only to read a handshake's token (10 a second per address, burst 20);
+   anything else from there, or failing the seal, is dropped. UDP carries
+   `PlayerInput` and `UdpHandshake` only: any other message that arrives
+   sealed is dropped and counted in `apexsim_udp_datagrams_rejected`, so
+   control traffic stays on TCP and its rate limit. Telemetry
    goes over UDP; a client that never handshakes (or whose handshake is
    never accepted: a client from before sealing) gets telemetry over TCP
    (droppable) and no `DriverFeedback` at all, which is UDP only because a
@@ -117,7 +140,8 @@ keep a hand-written C++ codec in step with `rmp_serde`. Protocol version 2
 5. Client sends `Heartbeat` over TCP every 2 s
    (`UApexNetSubsystem::HeartbeatIntervalSeconds`). The server drops a
    connection silent for `heartbeat_timeout_ms` (5 s) while it is in a
-   session, 30 s while it is in the lobby. `HeartbeatAck.server_tick` is
+   session, 30 s while it is in the lobby; the dropped connection's tasks
+   are told to stop and its socket is closed. `HeartbeatAck.server_tick` is
    the game loop's tick count (wrapping `u32`, not a session's tick).
    `Heartbeat.ping_ms` carries the round trip the client measured from the
    last ack (left off before the first), for the dashboard's player list.
@@ -175,7 +199,8 @@ session once its race is kept when the event is a championship's round. Client:
 `ApexProtocol::EncodeRequestChampionships`, `FApexChampionships`,
 `UApexNetSubsystem::RequestChampionships`.
 
-Joining a session: `SelectCar`, then `CreateSession` or `JoinSession`, answered
+Joining a session: `SelectCar` (an unknown car id is `Error 404`), then
+`CreateSession` or `JoinSession`, answered
 by `SessionJoined`, a `SessionRoster` (car index to player, reliable, resent
 whenever membership changes), `RacingLine`, `TrackSectors`, `CarSetupSheet`,
 the whole lap's `RoadState`. A
@@ -331,7 +356,9 @@ images as bins), named by the SHA-256 of its bytes as lowercase hex:
 - `UploadLivery { hash, chunk, chunks, bytes }` (named, chunks in order from
   0, 256 KiB each, 4 at most): on the last the server checks the hash and
   the package (`LiveryPackage::check`) and keeps it
-  (`livery_store::LiveryStore`, 64 MiB, the oldest out first), and the
+  (`livery_store::LiveryStore`, 64 MiB, the oldest out first) only when the
+  package names the car the uploader drives, and at most 3 per player (their
+  own oldest out first), and the
   driver's car wears it: `RosterEntry.OwnLivery` (PascalCase, left off when
   empty), cleared by any `SetLivery`. A refusal is an `Error`: 400 a bad
   package or chunk order, 413 over the caps, 409 from outside a session or
@@ -423,14 +450,22 @@ cannot grow server memory:
 |---|---|
 | Inbound events (TCP messages and bound UDP datagrams) | 1000 |
 | UDP outbound (shared) | 2000 |
-| Per-connection TCP outbound | 100 |
+| Per-connection TCP outbound | 256 |
 
-- **Critical** messages wait for room on the connection's queue; if that
-  fails the send returns `TransportError::QueueFull`, counts
-  `clients_disconnected_backpressure`, and the client is to be dropped.
-- **Droppable** messages use `try_send`: a full queue drops the message and
-  counts `tcp_messages_dropped` / `udp_messages_dropped` (logged every 100th
-  / 1000th). UDP sends are always droppable.
+The game loop never waits on a peer: every send to a connection is a
+`try_send`, and no lock on the connection table is held past it.
+
+- **Droppable** messages are queued only while 128 slots of the
+  connection's queue are free; otherwise they are dropped and counted in
+  `tcp_messages_dropped` / `udp_messages_dropped` (logged every 100th /
+  1000th). UDP sends are always droppable. The free half of the queue is
+  what a burst of Critical messages (a session join's racing line, roster
+  and timing) lands in behind a backlog of telemetry.
+- **Critical** messages that find the queue full mean the client is not
+  reading: the send returns `TransportError::QueueFull`, counts
+  `clients_disconnected_backpressure`, and the connection is closed (its
+  seat kept, as for a lost connection). A closing connection's writer has
+  2 s to put what is queued on the wire, then it is stopped.
 - While a track's sidecars load, up to 4096 events per connection are held in
   order (`track_loads::MAX_HELD_EVENTS`); past that the newest are dropped.
 
@@ -440,10 +475,12 @@ The counters are exported on `/metrics` ([operations.md](operations.md#health-an
 
 Token buckets per TCP connection: control traffic 10 msg/s (burst 20),
 `PlayerInput` and `Heartbeat` 300 msg/s (burst 60), own liveries
-(`UploadLivery`, `RequestLivery`) 4 msg/s (burst 8); a bucket per UDP source
-address at the input rate. A message over the limit is dropped and counted as
-a violation (a pre-auth message counts ten); 200 violations close the
-connection. Constants at the top of `transport.rs`.
+(`UploadLivery`, `RequestLivery`) 4 msg/s (burst 8); a bucket per connection
+at the input rate for UDP, charged once a datagram's seal holds, so a forged
+source address cannot spend a player's allowance. A message over the limit
+is dropped and counted as a violation (a pre-auth message, a second
+`Authenticate` or a frame that does not decode counts ten); 200 violations
+close the connection. Constants at the top of `transport.rs`.
 
 ## Checking it
 
@@ -454,11 +491,15 @@ connection. Constants at the top of `transport.rs`.
   the throttle it applied, and the slices make a blob that decodes), the seal
   (`test_udp_handshake_needs_the_seal`: bare, wrong-key and replayed
   handshakes never bind; `udp_seal.rs` unit tests cover tampering and
-  reordering), the tick
-  rate.
-- `auth_test.rs` (token mode, pre-auth drops), `tls_requirement_test.rs`,
+  reordering), UDP taking input only (`test_udp_refuses_everything_but_input`),
+  the tick rate.
+- `auth_test.rs` (token mode, pre-auth drops, a second `Authenticate`, a big
+  pre-login frame, the failed-login lockout), `tls_requirement_test.rs`,
   `transport_backpressure_test.rs` (bounded queues, priorities, metrics),
-  `live_spectator_test.rs`, `showcase_test.rs`.
+  `live_spectator_test.rs`, `showcase_test.rs`. The unit tests in
+  `transport.rs` cover name cleaning, the lockout, the connection caps, the
+  queue headroom, the kick on a full queue and the stop of a timed-out
+  connection.
 - Client: `ApexSim.Net.Protocol.*`, `ApexSim.Net.Udp.*` (including
   `.Robustness`: truncated and garbage input, and `.OwnCarStateAssembler`),
   `ApexSim.Net.MsgPack.*`.
@@ -477,11 +518,14 @@ connection. Constants at the top of `transport.rs`.
   counter after a reconnect on the same `AuthSuccess`) has every datagram
   after the highest one dropped as a replay with nothing in the game but a
   car that stops answering; `apexsim_udp_datagrams_rejected` climbing is
-  the tell. A fresh `Authenticate` gets a fresh key and counter.
+  the tell. A new connection's `Authenticate` gets a fresh key and counter.
 - A full grid's telemetry frame is one datagram. A receive buffer smaller than
   the frame drops it whole and the cars freeze; the client's drop log is
   Verbose, so it looks like a server stall.
-- A Critical message to a client whose queue stays full disconnects it; do not
-  make a per-tick message Critical.
+- A Critical message to a client whose queue is full disconnects it at once;
+  do not make a per-tick message Critical, and do not send more than about
+  128 Critical messages to one client in a burst.
+- Several players behind one NAT share an IP address: 32 connections, and
+  one failed-login lockout, between them.
 - A Windows wait shorter than the timer resolution rounds up to it: never put a
   short `tokio::time::timeout` on the loop's receive path.

@@ -1,11 +1,14 @@
 //! Players' own liveries as the server keeps them (N11, `crate::livery`):
 //! uploads assembled per connection (`UploadLivery`, chunks in order), then
 //! checked and kept by the SHA-256 of their bytes for any client to fetch
-//! (`RequestLivery`). The store holds `MAX_STORE_BYTES` at most; past that
-//! the oldest kept go first, and a client asking for one gone is told so
-//! (`LiveryChunk.Chunks` 0) and paints the car's works livery.
+//! (`RequestLivery`). A livery is kept only for the car its uploader drives.
+//! Each player keeps `MAX_PLAYER_LIVERIES` at most, their own oldest going
+//! first, so one player cannot push everyone else's out; the store holds
+//! `MAX_STORE_BYTES` at most, past that the oldest kept go first. A client
+//! asking for one gone is told so (`LiveryChunk.Chunks` 0) and paints the
+//! car's works livery.
 
-use crate::data::ConnectionId;
+use crate::data::{CarConfigId, ConnectionId, PlayerId};
 use crate::livery::{
     LiveryError, LiveryPackage, LIVERY_CHUNK_BYTES, MAX_LIVERY_BYTES, MAX_LIVERY_CHUNKS,
 };
@@ -14,6 +17,19 @@ use std::sync::Arc;
 
 /// The liveries kept, bytes at most.
 pub const MAX_STORE_BYTES: usize = 64 << 20;
+
+/// The liveries one player's uploads keep at most: the one they wear and a
+/// couple they tried before it.
+pub const MAX_PLAYER_LIVERIES: usize = 3;
+
+/// Who sends an upload's chunks: their connection, their player and the car
+/// they drive (`None` outside a seat), which the livery must be for.
+#[derive(Debug, Clone, Copy)]
+pub struct Uploader {
+    pub connection: ConnectionId,
+    pub player: PlayerId,
+    pub car: Option<CarConfigId>,
+}
 
 /// The SHA-256 of `bytes`, lowercase hex: a livery's name.
 pub fn hash_of(bytes: &[u8]) -> String {
@@ -78,22 +94,41 @@ pub struct LiveryStore {
     kept: HashMap<String, Arc<Vec<u8>>>,
     /// The hashes kept, oldest first.
     order: VecDeque<String>,
+    /// Who first kept each hash.
+    owner: HashMap<String, PlayerId>,
+    /// Each player's hashes kept, oldest first.
+    by_player: HashMap<PlayerId, VecDeque<String>>,
     bytes: usize,
     uploads: HashMap<ConnectionId, Upload>,
 }
 
+/// The refusal of a livery for a car the uploader does not drive.
+fn another_car() -> Refused {
+    Refused {
+        code: 409,
+        message: "The livery is for another car than the one you drive".into(),
+    }
+}
+
 impl LiveryStore {
-    /// One chunk of an upload on `connection`. Chunk 0 starts a new one
+    /// One chunk of an upload from `from`. Chunk 0 starts a new one
     /// (dropping one under way); any other must be the next. On the last the
-    /// bytes must hash to `hash` and read as a package within the caps.
+    /// bytes must hash to `hash` and read as a package within the caps, for
+    /// the car `from` drives; only then is it kept, under `from`'s quota.
     pub fn receive(
         &mut self,
-        connection: ConnectionId,
+        from: Uploader,
         hash: &str,
         chunk: u32,
         chunks: u32,
         bytes: &[u8],
     ) -> Result<Received, Refused> {
+        let connection = from.connection;
+        // Nothing is assembled for a player without a car to wear it.
+        let Some(car) = from.car else {
+            self.uploads.remove(&connection);
+            return Err(another_car());
+        };
         if chunks == 0 || chunks > MAX_LIVERY_CHUNKS || chunk >= chunks {
             self.uploads.remove(&connection);
             return Err(Refused {
@@ -144,25 +179,51 @@ impl LiveryStore {
             return Err(Refused::bad("The livery does not match its hash"));
         }
         let package = LiveryPackage::check(&upload.bytes)?;
-        self.keep(upload.hash.clone(), upload.bytes);
+        if uuid::Uuid::parse_str(&package.car).ok() != Some(car) {
+            return Err(another_car());
+        }
+        self.keep(from.player, upload.hash.clone(), upload.bytes);
         Ok(Received::Done {
             hash: upload.hash,
             package,
         })
     }
 
-    /// Keep a livery's bytes under its hash, the oldest going past the cap.
-    fn keep(&mut self, hash: String, bytes: Vec<u8>) {
+    /// Keep a livery's bytes under its hash for `player`: their own oldest
+    /// go past their quota, then anyone's oldest past the store's cap.
+    fn keep(&mut self, player: PlayerId, hash: String, bytes: Vec<u8>) {
         if self.kept.contains_key(&hash) {
             return;
         }
         self.bytes += bytes.len();
         self.kept.insert(hash.clone(), Arc::new(bytes));
-        self.order.push_back(hash);
+        self.order.push_back(hash.clone());
+        self.owner.insert(hash.clone(), player);
+        let theirs = self.by_player.entry(player).or_default();
+        theirs.push_back(hash);
+        let excess = theirs.len().saturating_sub(MAX_PLAYER_LIVERIES);
+        let over: Vec<String> = theirs.drain(..excess).collect();
+        for old in over {
+            self.forget(&old);
+        }
         while self.bytes > MAX_STORE_BYTES && self.order.len() > 1 {
-            if let Some(old) = self.order.pop_front() {
-                if let Some(gone) = self.kept.remove(&old) {
-                    self.bytes -= gone.len();
+            if let Some(old) = self.order.front().cloned() {
+                self.forget(&old);
+            }
+        }
+    }
+
+    /// Drop a kept livery from every book.
+    fn forget(&mut self, hash: &str) {
+        if let Some(gone) = self.kept.remove(hash) {
+            self.bytes -= gone.len();
+        }
+        self.order.retain(|h| h != hash);
+        if let Some(player) = self.owner.remove(hash) {
+            if let Some(theirs) = self.by_player.get_mut(&player) {
+                theirs.retain(|h| h != hash);
+                if theirs.is_empty() {
+                    self.by_player.remove(&player);
                 }
             }
         }
@@ -221,13 +282,29 @@ mod tests {
         .unwrap()
     }
 
+    /// Connection and player `n`, driving the car `package` paints.
+    fn driver(n: u128) -> Uploader {
+        Uploader {
+            connection: uuid::Uuid::from_u128(n),
+            player: uuid::Uuid::from_u128(1000 + n),
+            car: Some(uuid::Uuid::from_u128(5)),
+        }
+    }
+
     fn upload(store: &mut LiveryStore, conn: u128, bytes: &[u8]) -> Result<Received, Refused> {
-        let conn = uuid::Uuid::from_u128(conn);
+        upload_as(store, driver(conn), bytes)
+    }
+
+    fn upload_as(
+        store: &mut LiveryStore,
+        from: Uploader,
+        bytes: &[u8],
+    ) -> Result<Received, Refused> {
         let hash = hash_of(bytes);
         let chunks: Vec<&[u8]> = bytes.chunks(LIVERY_CHUNK_BYTES).collect();
         let mut last = Ok(Received::Partial);
         for (i, c) in chunks.iter().enumerate() {
-            last = store.receive(conn, &hash, i as u32, chunks.len() as u32, c);
+            last = store.receive(from, &hash, i as u32, chunks.len() as u32, c);
             if last.is_err() {
                 break;
             }
@@ -258,7 +335,7 @@ mod tests {
     #[test]
     fn bad_uploads_are_refused() {
         let mut store = LiveryStore::default();
-        let one = uuid::Uuid::from_u128(1);
+        let one = driver(1);
         let bytes = package(10);
         // A wrong hash.
         let refused = store
@@ -292,13 +369,60 @@ mod tests {
     fn the_oldest_go_past_the_cap() {
         let mut store = LiveryStore::default();
         let mut hashes = Vec::new();
+        // Eighty players, one large livery each.
         for i in 0..80 {
             let bytes = package(1_000_000 - 200 + i);
             hashes.push(hash_of(&bytes));
-            upload(&mut store, 1, &bytes).unwrap();
+            upload(&mut store, i as u128, &bytes).unwrap();
         }
         assert!(store.bytes <= MAX_STORE_BYTES);
         assert!(store.get(&hashes[0]).is_none(), "the first is gone");
         assert!(store.get(&hashes[79]).is_some(), "the last is kept");
+    }
+
+    /// One player uploading again and again keeps their newest few and
+    /// pushes nobody else's out.
+    #[test]
+    fn a_player_keeps_a_few_and_never_flushes_the_others() {
+        let mut store = LiveryStore::default();
+        let theirs = package(500_000);
+        upload(&mut store, 2, &theirs).unwrap();
+        let mut mine = Vec::new();
+        for i in 0..80 {
+            let bytes = package(1_000_000 - 200 + i);
+            mine.push(hash_of(&bytes));
+            upload(&mut store, 1, &bytes).unwrap();
+        }
+        assert!(store.get(&hash_of(&theirs)).is_some(), "the other's stays");
+        let kept: Vec<bool> = mine.iter().map(|h| store.get(h).is_some()).collect();
+        assert_eq!(kept.iter().filter(|k| **k).count(), MAX_PLAYER_LIVERIES);
+        assert!(
+            kept[80 - MAX_PLAYER_LIVERIES..].iter().all(|k| *k),
+            "the newest"
+        );
+        assert_eq!(store.order.len(), MAX_PLAYER_LIVERIES + 1);
+    }
+
+    /// A livery for a car the uploader does not drive, or from someone
+    /// with no car, is never kept.
+    #[test]
+    fn a_livery_for_another_car_is_not_kept() {
+        let mut store = LiveryStore::default();
+        let bytes = package(10);
+        let other_car = Uploader {
+            car: Some(uuid::Uuid::from_u128(6)),
+            ..driver(1)
+        };
+        assert_eq!(
+            upload_as(&mut store, other_car, &bytes).unwrap_err().code,
+            409
+        );
+        let no_car = Uploader {
+            car: None,
+            ..driver(1)
+        };
+        assert_eq!(upload_as(&mut store, no_car, &bytes).unwrap_err().code, 409);
+        assert!(store.get(&hash_of(&bytes)).is_none());
+        assert!(store.kept.is_empty() && store.order.is_empty());
     }
 }

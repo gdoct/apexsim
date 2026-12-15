@@ -301,11 +301,20 @@ impl LobbyManager {
 
         // Track player's session membership (but keep them in the players list)
         if state.players.contains_key(&player_id) {
-            state.player_sessions.insert(player_id, session_id);
+            // A player is counted in one session, once: a seat in another
+            // moves here (the join handler has given it up first), and a
+            // join of the session they are in counts nothing more.
+            let before = state.player_sessions.insert(player_id, session_id);
+            if before == Some(session_id) {
+                return true;
+            }
+            if let Some(old) = before.and_then(|old| state.sessions.get_mut(&old)) {
+                old.current_player_count = old.current_player_count.saturating_sub(1);
+            }
 
             // Update session player count
             if let Some(session) = state.sessions.get_mut(&session_id) {
-                session.current_player_count += 1;
+                session.current_player_count = session.current_player_count.saturating_add(1);
             }
 
             debug!("Player {} joined session {}", player_id, session_id);
@@ -328,11 +337,20 @@ impl LobbyManager {
 
         // Keep player in lobby, but track them as a spectator
         if state.players.contains_key(&player_id) {
-            state.spectators.insert(player_id, session_id);
+            // A spectator is counted once, in the one session they watch:
+            // watching another moves them, watching the same again counts
+            // nothing (a count that only grew would wrap, or panic the loop).
+            let before = state.spectators.insert(player_id, session_id);
+            if before == Some(session_id) {
+                return true;
+            }
+            if let Some(old) = before.and_then(|old| state.sessions.get_mut(&old)) {
+                old.spectator_count = old.spectator_count.saturating_sub(1);
+            }
 
             // Update spectator count
             if let Some(session) = state.sessions.get_mut(&session_id) {
-                session.spectator_count += 1;
+                session.spectator_count = session.spectator_count.saturating_add(1);
             }
 
             debug!(
@@ -675,5 +693,94 @@ mod tests {
             lobby.get_spectating_session(player_id).await,
             Some(session_id)
         );
+    }
+
+    fn open_session(session_id: SessionId, max_players: u8) -> LobbySessionInfo {
+        LobbySessionInfo {
+            session_id,
+            host_player_id: Uuid::new_v4(),
+            host_name: "Host".to_string(),
+            track_name: "Test Track".to_string(),
+            track_file: "tracks/TestTrack.yaml".to_string(),
+            track_config_id: Uuid::new_v4(),
+            session_kind: SessionKind::Multiplayer,
+            conditions: SessionConditions::DEFAULT,
+            damage: DamageLevel::Full,
+            lap_limit: 3,
+            race_seconds: None,
+            classes: Vec::new(),
+            weekend_waiting: false,
+            pit_rule: PitRule::default(),
+            race_rules: Default::default(),
+            max_players,
+            current_player_count: 0,
+            spectator_count: 0,
+            state: SessionState::Lobby,
+            visibility: SessionVisibility::Public,
+            password_hash: None,
+            created_at: std::time::Instant::now(),
+            persistent: false,
+        }
+    }
+
+    async fn lobby_player(lobby: &LobbyManager) -> PlayerId {
+        let player_id = Uuid::new_v4();
+        lobby
+            .add_player(LobbyPlayerState {
+                player_id,
+                player_name: "P".to_string(),
+                connection_id: Uuid::new_v4(),
+                selected_car: None,
+            })
+            .await;
+        player_id
+    }
+
+    async fn counts(lobby: &LobbyManager, session_id: SessionId) -> (u8, u8) {
+        let state = lobby.state.read().await;
+        let s = &state.sessions[&session_id];
+        (s.current_player_count, s.spectator_count)
+    }
+
+    /// A spectator who asks to watch again and again is counted once: the
+    /// count never grows past the people watching (a `u8` that only grew
+    /// panicked the game loop on its 256th join in a debug build).
+    #[tokio::test]
+    async fn a_spectator_is_counted_once() {
+        let lobby = LobbyManager::new();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        lobby.register_session(open_session(a, 8)).await;
+        lobby.register_session(open_session(b, 8)).await;
+        let watcher = lobby_player(&lobby).await;
+
+        for _ in 0..300 {
+            assert!(lobby.join_as_spectator(watcher, a).await);
+        }
+        assert_eq!(counts(&lobby, a).await, (0, 1));
+
+        // Watching another moves the count with them.
+        assert!(lobby.join_as_spectator(watcher, b).await);
+        assert_eq!(counts(&lobby, a).await, (0, 0));
+        assert_eq!(counts(&lobby, b).await, (0, 1));
+        assert_eq!(lobby.leave_spectating(watcher).await, Some(b));
+    }
+
+    /// A driver is counted in one session, once.
+    #[tokio::test]
+    async fn a_driver_is_counted_once() {
+        let lobby = LobbyManager::new();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        lobby.register_session(open_session(a, 8)).await;
+        lobby.register_session(open_session(b, 8)).await;
+        let driver = lobby_player(&lobby).await;
+
+        assert!(lobby.join_session(driver, a).await);
+        assert!(lobby.join_session(driver, a).await);
+        assert_eq!(counts(&lobby, a).await, (1, 0));
+
+        assert!(lobby.join_session(driver, b).await);
+        assert_eq!(counts(&lobby, a).await, (0, 0));
+        assert_eq!(counts(&lobby, b).await, (1, 0));
+        assert_eq!(lobby.get_player_session(driver).await, Some(b));
     }
 }

@@ -43,7 +43,9 @@ belong to these rules are described briefly beside them.
 - `server/server/src/server.rs`: `ServerState::create_session` (resolves the
   conditions, clamps the rules, seeds the AI)
 - `server/server/src/game_loop/dispatch.rs`: message handlers; a watch-only kind
-  refused
+  refused; one session per player (`leave_other_places`)
+- `server/server/src/lobby.rs`: `LobbyManager`, the listing's player and
+  spectator counts
 - `server/server/src/game_loop/tick.rs`: ticking, removal of empty sessions (and
   of sessions whose drivers are all away past the grace), lap timing out,
   qualifying and record submission
@@ -1761,6 +1763,31 @@ Client: `FApexTimingBoard` (`UApexNetSubsystem::GetTimingBoard`) tallies
 splits and bests; the HUD paints the sector strip (purple session best,
 green personal best, amber slower), "LAP INVALID", and a delta against the
 quickest legal lap seen.
+
+## One session per player
+
+A player drives in one session at a time and watches one at most, so one
+player cannot hold several sessions open and fill `[server] max_sessions`:
+
+- `CreateSession` and `JoinSession` first leave whatever else the player is
+  in (`dispatch::leave_other_places`): a seat in another session, held or
+  driven (`give_up_seat`), and a session they watch. A session left with
+  nobody in it ends then. No `SessionLeft` is sent for it: the
+  `SessionJoined` that follows takes its place.
+- `JoinSession` of the session the player drives in already is `Error 409`
+  ("Already driving in that session"); a seat held there is resumed
+  instead (see "Reconnecting").
+- The lobby counts each driver and spectator once
+  (`LobbyManager::join_session`, `join_as_spectator`): watching the same
+  session again counts nothing, watching another moves the count with
+  them, and the counts saturate.
+- `CreateSession` holds `max_players` and `ai_count` to
+  `server::MAX_SESSION_CARS` (64). A create that the handler refuses
+  (no car selected, a switched-off track or car, a watch-only kind, no room
+  counting the session the player would leave) loads no track
+  (`track_loads::would_create`).
+- `SelectCar` with a car the server does not have is `Error 404` ("Car
+  configuration not found").
 
 ## Reconnecting
 
