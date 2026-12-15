@@ -1034,7 +1034,8 @@ HOSTING FOR OTHER PEOPLE
     Out of the box the server accepts any name (auth mode "dev") and does not
     require TLS, which suits a LAN or a private game among friends. For
     anything public, edit Server\server.toml: set require_tls = true with a
-    certificate and key, and switch [auth] to mode = "token".
+    certificate and key, switch [auth] to mode = "token", and remove
+    allow_insecure_network = true from [auth].
 
     The game tries TLS on its own (settings.yml server.tls: auto). With a
     certificate from a public CA nothing more is needed. With a self-signed

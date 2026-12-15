@@ -112,7 +112,7 @@ function showLogin() {
     <input class="input" id="token" type="password" autocomplete="current-password" placeholder="Access token" autofocus>
     <div class="err" id="login-err"></div>
     <button class="btn primary" style="height:44px;font-size:19px">SIGN IN</button>
-    <div class="eyebrow" style="line-height:1.6">THE TOKEN IS admin.token IN server.toml.<br>IF NONE IS SET THE SERVER PRINTED A ONE-RUN TOKEN IN ITS LOG AT STARTUP.</div>
+    <div class="eyebrow" style="line-height:1.6">THE TOKEN IS admin.token IN server.toml.<br>IF NONE IS SET THE SERVER PRINTED A ONE-RUN TOKEN ON ITS CONSOLE AT STARTUP.</div>
   </form></div>`;
   $('#login').addEventListener('submit', async e => {
     e.preventDefault();
@@ -989,7 +989,13 @@ PAGES.history = el => {
     const csv = e.target.closest('[data-csv]');
     if (csv) {
       const h = rows.find(r => r.id === csv.dataset.csv);
-      const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+      // Quoted, its quotes doubled; a cell a spreadsheet would read as a
+      // formula (= + - @, tab, CR) gets a leading ' (a name is a player's text).
+      const q = v => {
+        let s = String(v ?? '');
+        if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+        return '"' + s.replace(/"/g, '""') + '"';
+      };
       const text = ['position,driver,ai,car,laps,best_lap_ms', ...h.results.map(x => [x.pos ?? '', q(x.name), x.ai, q(x.car), x.laps ?? '', x.best_ms ?? ''].join(','))].join('\n');
       const a = document.createElement('a');
       a.href = URL.createObjectURL(new Blob([text], { type: 'text/csv' }));

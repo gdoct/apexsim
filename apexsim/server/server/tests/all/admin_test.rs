@@ -336,6 +336,55 @@ async fn login_trades_the_token_for_a_cookie_and_locks_out_guessing() {
     assert_eq!(locked.status, 429);
 }
 
+/// Wrong `Authorization: Bearer` tokens count against the same lockout as
+/// the login: guessing by script is as slow as guessing by hand.
+#[tokio::test]
+async fn wrong_bearer_tokens_lock_the_address_out_too() {
+    let d = start_dashboard().await;
+    let wrong = [("Authorization", "Bearer not-the-token")];
+    for _ in 0..5 {
+        let r = http(d.http, "GET", "/api/overview", &wrong, None).await;
+        assert_eq!(r.status, 401);
+    }
+    assert_eq!(get(&d, "/api/overview").await.status, 429);
+    let login = http(
+        d.http,
+        "POST",
+        "/api/login",
+        &[],
+        Some(&format!(r#"{{"token":"{TOKEN}"}}"#)),
+    )
+    .await;
+    assert_eq!(login.status, 429, "the login shares the count");
+}
+
+/// A request naming a host the dashboard does not answer to (a page that
+/// rebound its name to this address) is refused, token or not.
+#[tokio::test]
+async fn an_unknown_host_name_is_refused() {
+    let d = start_dashboard().await;
+    let ask = |host: String| {
+        let addr = d.http;
+        async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET /api/overview HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\
+                 Authorization: Bearer {TOKEN}\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
+                .await
+                .expect("response in time")
+                .ok();
+            String::from_utf8_lossy(&raw).into_owned()
+        }
+    };
+    assert!(ask("evil.example".into()).await.starts_with("HTTP/1.1 421"));
+    let by_address = ask(d.http.to_string()).await;
+    assert!(by_address.starts_with("HTTP/1.1 200"), "{by_address}");
+}
+
 #[tokio::test]
 async fn a_write_from_another_origin_is_refused() {
     let d = start_dashboard().await;
@@ -1619,6 +1668,29 @@ async fn the_config_editor_validates_backs_up_and_reports_what_changed() {
     let again = put(&faster).await.json();
     assert_eq!(again["restart_required"], false);
 
+    // A folder, a file or the webhook is the file on disk's alone.
+    for (from, to) in [
+        ("dir = \"./records\"", "dir = \"/tmp/elsewhere\""),
+        ("webhook_url = \"\"", "webhook_url = \"http://10.0.0.1/\""),
+    ] {
+        assert!(faster.contains(from), "{from}");
+        let moved = put(&faster.replacen(from, to, 1)).await;
+        assert_eq!(moved.status, 422, "{}", moved.body);
+        assert!(moved.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("on the server's disk"));
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), faster);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for file in [path.clone(), dir.path().join("server.toml.bak")] {
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", file.display());
+        }
+    }
+
     // A live key goes into force as it is saved, with no restart.
     let fewer = faster.replace("max_sessions = 8", "max_sessions = 3");
     assert_ne!(fewer, faster);
@@ -1706,7 +1778,7 @@ async fn the_log_endpoint_filters_by_level_and_text() {
 /// the pages can be looked at in a browser.
 ///
 /// `cargo test --test all admin_test::serve_demo_dashboard -- --ignored --nocapture`
-/// then open http://127.0.0.1:19003 and sign in with the token `demo`.
+/// then open http://127.0.0.1:19003 and sign in with the token `demo-dashboard-token`.
 /// `ADMIN_DEMO_SECONDS` (default 600) is how long it runs.
 #[tokio::test]
 #[ignore]
@@ -1715,7 +1787,7 @@ async fn serve_demo_dashboard() {
         |c| {
             c.admin.http_bind = "127.0.0.1:19003".into();
             c.admin.https_bind = "127.0.0.1:19004".into();
-            c.admin.token = "demo".into();
+            c.admin.token = "demo-dashboard-token".into();
             c.network.tcp_bind = "127.0.0.1:19000".into();
             c.network.udp_bind = "127.0.0.1:19001".into();
             c.network.health_bind = "127.0.0.1:19002".into();

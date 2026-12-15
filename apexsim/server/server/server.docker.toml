@@ -28,6 +28,13 @@ console_enabled = true
 # mode = "token" and list shared secrets in `tokens`.
 mode = "dev"
 tokens = []
+# This container listens on 0.0.0.0 with auth "dev" and TLS off, which the
+# server refuses without allow_insecure_network = true: anyone who reaches
+# the ports joins, and tokens and the UDP key cross the network in the
+# clear. Fine on a LAN. Once you set mode = "token" and TLS
+# (APEXSIM_NETWORK_REQUIRE_TLS=true with a certificate), turn it off
+# (or APEXSIM_AUTH_ALLOW_INSECURE_NETWORK=false).
+allow_insecure_network = true
 
 [records]
 # Best legal lap per driver, track and car, kept across restarts in
@@ -74,8 +81,10 @@ list = "/content/showcase.yml"
 [admin]
 # Web dashboard (docs/server/operations.md). Bound to all interfaces inside the
 # container; publish the ports deliberately. Set the access token with
-# APEXSIM_ADMIN_TOKEN (empty: a random one is printed in `docker logs` at each
-# start). The self-signed HTTPS certificate and the ban list are kept in /data.
+# APEXSIM_ADMIN_TOKEN, at least 16 characters (empty: a random one is printed
+# in `docker logs` at each start). A host name you reach it by goes in
+# host_names (APEXSIM_ADMIN_HOST_NAMES, comma separated). The self-signed
+# HTTPS certificate and the ban list are kept in /data.
 enabled = true
 http_bind = "0.0.0.0:4941"
 https_bind = "0.0.0.0:4942"

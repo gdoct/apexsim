@@ -544,7 +544,8 @@ pub fn sheets_csv(event: &Event) -> String {
     let mut out = String::from(
         "phase,position,name,driver_id,ai_id,car,laps,best_lap_ms,race_time_ms,status,knocked_out_in\n",
     );
-    let quoted = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    // Quoted, and a formula in a player's name written as text.
+    let quoted = crate::results::csv_cell;
     let opt = |v: Option<u32>| v.map_or(String::new(), |v| v.to_string());
     for result in &event.results {
         for l in &result.lines {

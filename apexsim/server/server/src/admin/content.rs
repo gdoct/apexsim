@@ -75,9 +75,33 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
+/// The largest `car.toml` an upload takes.
+const MAX_CAR_TOML_BYTES: usize = 1024 * 1024;
+/// The largest track YAML an upload takes: the loader makes many times its
+/// size in memory, and a shipped track is a few hundred kilobytes.
+const MAX_TRACK_YAML_BYTES: usize = 16 * 1024 * 1024;
+
+/// One upload at a time: each checks the catalog, writes and adds with no
+/// other upload in between, while the state lock is taken only to read and
+/// then to add, never across a write.
+static UPLOADS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Names Windows keeps for devices, whatever the extension (`NUL.yaml` is
+/// the device too).
+fn is_windows_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (upper.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && upper.as_bytes()[3].is_ascii_digit())
+}
+
 /// A folder or file name made safe to join to a path: letters, digits,
 /// `-`, `_`, `.` and spaces (anything else becomes `_`), never `.` or
-/// `..`, at most 64 characters.
+/// `..` or a Windows device name, at most 64 characters.
 fn safe_name(name: &str) -> Option<String> {
     let cleaned: String = name
         .trim()
@@ -91,8 +115,8 @@ fn safe_name(name: &str) -> Option<String> {
         })
         .take(64)
         .collect();
-    let cleaned = cleaned.trim().trim_matches('.').to_string();
-    (!cleaned.is_empty()).then_some(cleaned)
+    let cleaned = cleaned.trim_matches(|c| c == '.' || c == ' ').to_string();
+    (!cleaned.is_empty() && !is_windows_device_name(&cleaned)).then_some(cleaned)
 }
 
 /// Whether `path` lies under `<dir>/custom`, compared as the loader
@@ -108,32 +132,46 @@ type State = tokio::sync::RwLock<ServerState>;
 /// Upload a car's `car.toml`. Returns the car's id and name. Blocking: run
 /// it off the runtime.
 pub fn upload_car(state: &State, bytes: &[u8]) -> Result<serde_json::Value, String> {
+    if bytes.len() > MAX_CAR_TOML_BYTES {
+        return Err(format!(
+            "car.toml is larger than {} MB",
+            MAX_CAR_TOML_BYTES / (1024 * 1024)
+        ));
+    }
     let text = std::str::from_utf8(bytes).map_err(|_| "car.toml is not UTF-8 text")?;
-    // Parsed from a scratch file first: nothing is replaced until it loads.
-    let probe = std::env::temp_dir().join(format!("apexsim-upload-{}.car.toml", Uuid::new_v4()));
-    std::fs::write(&probe, text).map_err(|e| e.to_string())?;
-    let loaded = crate::car_loader::CarLoader::load_from_file(&probe);
-    let _ = std::fs::remove_file(&probe);
-    let car = loaded.map_err(|e| e.to_string())?;
+    // Parsed from the bytes first: nothing is written until it loads.
+    let car =
+        crate::car_loader::CarLoader::load_from_str(text, "car.toml").map_err(|e| e.to_string())?;
 
     let folder = safe_name(&car.name).ok_or("the car has no usable name")?;
+    let _one_at_a_time = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
     let cars_dir = state.blocking_read().config.content.cars_dir();
     let target = Path::new(&cars_dir)
         .join("custom")
         .join(&folder)
         .join("car.toml");
-    // The same custom car again replaces it; any other car keeps its id.
-    let replaces_itself = crate::car_loader::CarLoader::load_from_file(&target)
-        .is_ok_and(|on_disk| on_disk.id == car.id);
-    let mut st = state.blocking_write();
-    if let Some(existing) = st.car_configs.get(&car.id).filter(|_| !replaces_itself) {
+    // The same custom car again replaces it; another car of the same name
+    // is not written over (a file that no longer loads is), and any other
+    // car keeps its id.
+    let on_disk = crate::car_loader::CarLoader::load_from_file(&target).ok();
+    if on_disk.as_ref().is_some_and(|c| c.id != car.id) {
+        return Err(format!(
+            "{} holds another car; give the new car another name",
+            target.display()
+        ));
+    }
+    let replaces_itself = on_disk.is_some();
+    if let Some(existing) = state
+        .blocking_read()
+        .car_configs
+        .get(&car.id)
+        .filter(|_| !replaces_itself)
+    {
         return Err(format!(
             "a car with this id is already loaded ({}); give the new car its own id",
             existing.name
         ));
     }
-    // A car.toml is a few kilobytes: written under the lock, so a second
-    // upload of the same id cannot slip in between.
     write_atomic(&target, text.as_bytes())
         .map_err(|e| format!("cannot write {}: {}", target.display(), e))?;
     info!(
@@ -143,7 +181,7 @@ pub fn upload_car(state: &State, bytes: &[u8]) -> Result<serde_json::Value, Stri
         target.display()
     );
     let reply = json!({ "id": car.id, "name": car.name, "file": target.to_string_lossy() });
-    st.car_configs.insert(car.id, car);
+    state.blocking_write().car_configs.insert(car.id, car);
     Ok(reply)
 }
 
@@ -154,6 +192,9 @@ pub fn upload_track_file(
     file_name: &str,
     bytes: &[u8],
 ) -> Result<serde_json::Value, String> {
+    if is_windows_device_name(file_name.trim()) {
+        return Err("the file name is one Windows keeps for a device".into());
+    }
     let name = safe_name(file_name).ok_or("a file name is needed")?;
     if name != file_name.trim() {
         return Err("the file name may only hold letters, digits, '-', '_', '.' and spaces".into());
@@ -162,13 +203,21 @@ pub fn upload_track_file(
     if stem.is_empty() || stem == name {
         return Err("a track file is named <Track>.yaml or <Track>.<sidecar>".into());
     }
+    let lower = name.to_ascii_lowercase();
+    let is_track =
+        (lower.ends_with(".yaml") || lower.ends_with(".yml")) && lower.matches('.').count() == 1;
+    if is_track && bytes.len() > MAX_TRACK_YAML_BYTES {
+        return Err(format!(
+            "a track file is at most {} MB",
+            MAX_TRACK_YAML_BYTES / (1024 * 1024)
+        ));
+    }
+
+    let _one_at_a_time = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
     let tracks_dir = PathBuf::from(state.blocking_read().config.content.tracks_dir());
     let dir = tracks_dir.join("custom").join(&stem);
     let target = dir.join(&name);
     let yaml = dir.join(format!("{stem}.yaml"));
-    let lower = name.to_ascii_lowercase();
-    let is_track =
-        (lower.ends_with(".yaml") || lower.ends_with(".yml")) && lower.matches('.').count() == 1;
 
     if !is_track {
         write_atomic(&target, bytes)
@@ -198,45 +247,36 @@ pub fn upload_track_file(
     }
 
     let text = std::str::from_utf8(bytes).map_err(|_| "the track file is not UTF-8 text")?;
-    // Parsed where it will live (the loader reads files beside it), the old
-    // file put back if it does not load or takes another track's id.
-    let previous = std::fs::read(&target).ok();
-    write_atomic(&target, text.as_bytes())
-        .map_err(|e| format!("cannot write {}: {}", target.display(), e))?;
-    let restore = |why: String| -> Result<serde_json::Value, String> {
-        match &previous {
-            Some(old) => {
-                let _ = write_atomic(&target, old);
-            }
-            None => {
-                let _ = std::fs::remove_file(&target);
-            }
-        }
-        Err(why)
-    };
-    let mut track = match crate::track_loader::TrackLoader::load_catalog_entry(&target) {
-        Ok(t) => t,
-        Err(e) => return restore(e.to_string()),
-    };
+    // Parsed from the bytes first: a file that does not load is never
+    // written, so it is never parsed again at the next start.
+    let mut track =
+        crate::track_loader::TrackLoader::load_from_string(text).map_err(|e| e.to_string())?;
+    // A file of another track at this path is not written over.
+    let on_disk = crate::track_loader::TrackLoader::load_catalog_entry(&target).ok();
+    if on_disk.is_some_and(|t| t.id != track.id) {
+        return Err(format!(
+            "{} holds another track; give the new one another name",
+            target.display()
+        ));
+    }
     let content_root = tracks_dir.parent().unwrap_or(&tracks_dir);
     let rel = target
         .strip_prefix(content_root)
         .unwrap_or(&target)
         .to_string_lossy()
         .replace('\\', "/");
-    let mut st = state.blocking_write();
-    if let Some(existing) = st.track_configs.get(&track.id) {
+    if let Some(existing) = state.blocking_read().track_configs.get(&track.id) {
         if existing.source_path.as_deref() != Some(rel.as_str()) {
-            let why = format!(
+            return Err(format!(
                 "a track with this track_id is already loaded ({}); give the new track its own track_id",
                 existing.name
-            );
-            drop(st);
-            return restore(why);
+            ));
         }
     }
+    // Written with no lock held; then swapped into the catalog.
+    write_atomic(&target, text.as_bytes())
+        .map_err(|e| format!("cannot write {}: {}", target.display(), e))?;
     track.source_path = Some(rel);
-    st.track_content.register(track.id, target.clone());
     info!(
         "Admin uploaded track {} ({}) to {}",
         track.name,
@@ -244,6 +284,8 @@ pub fn upload_track_file(
         target.display()
     );
     let reply = json!({ "file": target.to_string_lossy(), "track": { "id": track.id, "name": track.name } });
+    let mut st = state.blocking_write();
+    st.track_content.register(track.id, target.clone());
     st.track_configs.insert(track.id, track);
     Ok(reply)
 }
@@ -263,6 +305,11 @@ mod tests {
         assert_eq!(safe_name("a/b\\c").as_deref(), Some("a_b_c"));
         assert_eq!(safe_name(".."), None);
         assert_eq!(safe_name("   "), None);
+        assert_eq!(safe_name("NUL"), None);
+        assert_eq!(safe_name("com1.yaml"), None);
+        assert_eq!(safe_name("Con .yaml"), None);
+        assert_eq!(safe_name("Console").as_deref(), Some("Console"));
+        assert_eq!(safe_name("COM10").as_deref(), Some("COM10"));
     }
 
     #[test]

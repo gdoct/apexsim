@@ -121,7 +121,7 @@ CLIENT_LOGS = REPO / "game-unreal" / "Saved" / "Logs"
 EDITOR_BINARIES = REPO / "game-unreal" / "Binaries" / "Win64"
 
 BASE_PORT = 9400
-ADMIN_TOKEN = "verify"
+ADMIN_TOKEN = "verify-dashboard-token"
 # Engine start, shader warm-up and the track build come before the clock the
 # grab times are counted on.
 STARTUP_ALLOWANCE_S = 180.0

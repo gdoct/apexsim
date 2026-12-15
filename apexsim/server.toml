@@ -34,6 +34,12 @@ console_enabled = true
 # mode = "token" and list shared secrets in `tokens`.
 mode = "dev"
 tokens = []
+# The game ports above listen on every interface with auth "dev" and TLS
+# off, which the server refuses without allow_insecure_network = true:
+# anyone who reaches the ports joins, and tokens and the UDP key cross the
+# network in the clear. Meant for a LAN. On the internet set mode = "token"
+# and require_tls = true, and remove this line.
+allow_insecure_network = true
 
 [records]
 # Best legal lap per driver, track and car, kept across restarts in
@@ -90,8 +96,12 @@ road_contact = "mesh"
 # self-signed certificate made once and kept beside the ban list.
 #tls_cert_path = ""
 #tls_key_path = ""
-# Empty: a random token is made at every start and printed once in the log.
+# Empty: a random token is made at every start and printed once on the
+# console (not in the log). Set: at least 16 characters.
 #token = ""
+# Host names the dashboard answers to besides localhost, IP addresses and
+# this machine's name (a request naming any other is refused).
+#host_names = []
 #redirect_http_to_https = false
 #bans_file = "./records/bans.json"
 # The cars and tracks switched off on the Content view.

@@ -30,16 +30,21 @@ Paths in the config (`content`, `showcase`, `records`, TLS files) and the
 is absent means built-in defaults (logged); one that is present but does not
 parse or validate stops the server. Validation covers the tick rate
 (30-1000), bind addresses, that the content folders exist, the log level,
-`heartbeat_timeout_ms > heartbeat_interval_ms`, non-zero divisors, and TLS
-paths when TLS is required.
+`heartbeat_timeout_ms > heartbeat_interval_ms`, non-zero divisors, TLS
+paths when TLS is required, an `[admin] token` of at least 16 characters
+when one is set, and the open-network rule: a `tcp_bind` or `udp_bind` that
+is not loopback (`0.0.0.0` included) with `auth.mode = "dev"` or
+`require_tls = false` is refused unless `[auth] allow_insecure_network =
+true` (`APEXSIM_AUTH_ALLOW_INSECURE_NETWORK`) says the operator means it.
+A loopback server needs no opt-in.
 
 Three config files exist, for three places:
 
 | File | Used by | Notes |
 |---|---|---|
-| `server/server/server.toml` | `cargo run` in `server/server/` | Development: 420 Hz, binds 0.0.0.0, TLS off, auth `dev`, content root `../../../apexsim-content` |
+| `server/server/server.toml` | `cargo run` in `server/server/` | Development: 420 Hz, binds 0.0.0.0, TLS off, auth `dev` with `allow_insecure_network = true` (a LAN), content root `../../../apexsim-content` |
 | `server.toml` (code root) | Copied into the release package's `Server\` | `server/server/server.toml` with release-relative paths (content root `./content`); keep the two in step |
-| `server/server.docker.toml` | The Docker image | Paths under `/content` and `/data`; dashboard on 0.0.0.0 |
+| `server/server.docker.toml` | The Docker image | Paths under `/content` and `/data`; dashboard on 0.0.0.0; auth `dev`, TLS off and `allow_insecure_network = true`, to turn off once token auth and TLS are set |
 
 All three run at 420 Hz.
 
@@ -78,7 +83,9 @@ Every section and its keys (defaults from `config.rs`):
   daily rotation, async writer), `file_dir` (`./logs`). `RUST_LOG` wins over
   `--log-level`, which wins over the file.
 - `[auth]` - `mode = "dev"` accepts any token (logged as a warning); `mode =
-  "token"` accepts only one of `tokens`.
+  "token"` accepts only one of `tokens`. `allow_insecure_network` (false):
+  the opt-in a non-loopback game port needs with dev auth or without
+  `require_tls` (above); every shipped config sets it, for a LAN.
 - `[records]` - `enabled`, `dir` (`./records`), `replay_dir` (`./replays`,
   `APEXSIM_REPLAY_DIR`): lap records, ghosts and the
   stored qualifying results ([sessions.md](sessions.md)); `serve_replays`
@@ -99,9 +106,15 @@ Every section and its keys (defaults from `config.rs`):
   a multi-class race).
   `webhook_url` (empty: off) also POSTs each result to an `http://` or
   `https://` endpoint (`webhook.rs`, checked against the built-in Mozilla
-  roots, 10 s timeout, never retried); `webhook_format` is `json` (the
-  result as written) or `discord` (a `{"content": ...}` message: track,
-  distance, a line a car, cut to 2000 characters).
+  roots, 10 s timeout, never retried, at most 64 KB of the reply read);
+  `webhook_format` is `json` (the result as written) or `discord` (a
+  `{"content": ...}` message: track, distance, a line a car, cut to 2000
+  characters, with `allowed_mentions: {"parse": []}` so no name pings
+  anyone, and Discord's markdown characters in names escaped). A CSV cell
+  of free text (a name, a class) that starts with `=`, `+`, `-`, `@`, a tab
+  or a carriage return is written with a leading `'`, so a spreadsheet
+  shows it rather than running it (`results::csv_cell`; the events' sheets
+  and the dashboard's History export do the same).
 - `[physics]` - `road_contact = "mesh"` (default) or `"centerline"`
   ([apexsim-content/docs/road-mesh.md](../../../apexsim-content/docs/road-mesh.md)).
 - `[showcase]` - `enabled`, `dir` (`./showcase`), `list` (`./showcase.yml`,
@@ -126,7 +139,8 @@ comes from each driver's skill ([ai.md](ai.md)).
 Environment overrides use the `APEXSIM_` prefix (`APEXSIM_NETWORK_TCP_PORT=9100`,
 `APEXSIM_SERVER_TICK_RATE_HZ=120`, `APEXSIM_PHYSICS_ROAD_CONTACT=centerline`...);
 a `_PORT` variable replaces only the port of its bind. Each applied override
-is logged; one that does not parse is logged and ignored. The full list is in
+is logged (a `TOKEN` variable by name only, never its value); one that does
+not parse is logged and ignored. The full list is in
 CMDLINE.md.
 
 ## TLS and authentication
@@ -182,12 +196,27 @@ The game logs which it got: `Connected to <host>:<port> over TLS (TLSv1.3,
 <host>:<port> in PLAINTEXT`.
 - Token mode is a shared secret per server, not player accounts. Player
   identity is the name sent at login; records are keyed by it.
+- The game port closes a connection that has not logged in within 10 s,
+  keeps at most 1024 TCP connections open (32 per IP address), and locks an
+  address out for 60 s after 5 wrong tokens. Players behind one NAT share
+  the per-address limit and the lockout.
+- Driver keys (`driver_keys.rs`): at most 30 new driver ids are bound to a
+  key a minute across the server, and 100 000 in all; a proof past either
+  limit drives without its id, as a taken one does. `drivers.json` is
+  written off the connection's task, one write at a time; one that does not
+  parse is logged and moved aside to `drivers.json.corrupt`.
 
 ## Health and metrics
 
 On `health_bind`:
 
-- `/health` - 200 `OK` while running, 503 once shutdown has begun.
+- `/health` - 200 `OK` while running; 503 once shutdown has begun, or when
+  the game loop has not ticked for 10 s (stuck or ended). A game loop that
+  ends exits the process (code 70) for its supervisor to restart. The port
+  closes a connection that has not sent its headers within 5 s or has been
+  open 10 minutes, serves 64 connections from the network at once and 8 per
+  address (the machine's own are not capped by the 64), streams
+  `/recordings/<file>` from disk, and lists `/recordings` at most every 5 s.
 - `/ready` - 200 once content is loaded and the sockets are bound.
 - `/metrics` - Prometheus text: `apexsim_connected_players`,
   `apexsim_active_sessions`, `apexsim_telemetry_messages_sent`,
@@ -212,15 +241,24 @@ A web page for operators on `[admin] http_bind` / `https_bind` (default
 `127.0.0.1:4941` / `:4942`), compiled into the binary from
 `server/server/src/admin/web/`; nothing is served from disk.
 
-- **Access**: everything under `/api` needs `[admin] token` (empty: a random
-  one each start, printed once in the log). The login page trades it for an
-  HttpOnly, SameSite=Strict cookie lasting 12 h (`Secure` over HTTPS);
-  scripts may send `Authorization: Bearer <token>`. Five wrong tokens from one
-  address lock it out for a minute; writes with a foreign `Origin` are refused.
+- **Access**: everything under `/api` needs `[admin] token`, at least 16
+  characters (empty: a random one each start, printed once on the console,
+  stderr, and never into the log or the Logs view). The login page trades it
+  for an HttpOnly, SameSite=Strict cookie lasting 12 h (`Secure` over
+  HTTPS); scripts may send `Authorization: Bearer <token>`. Five wrong
+  tokens from one address, at the login and as Bearer alike, lock it out
+  for a minute (429); writes with a foreign `Origin` are refused.
   `redirect_http_to_https` sends plain HTTP to the HTTPS listener.
+- **Host names**: a request whose `Host` is not a literal address,
+  `localhost` (or a name under it), this machine's name (`COMPUTERNAME` /
+  `HOSTNAME`) or one of `[admin] host_names` (`APEXSIM_ADMIN_HOST_NAMES`,
+  comma separated) gets 421, so a page that rebinds its own name to the
+  dashboard's address (DNS rebinding) reaches nothing. A dashboard reached
+  by a DNS name needs that name in `host_names`.
 - **HTTPS certificate**: `[admin] tls_cert_path` / `tls_key_path`, else the
   game port's when those files exist, else a self-signed one written beside
-  `bans_file` as `admin-selfsigned.crt/.key`.
+  `bans_file` as `admin-selfsigned.crt/.key` (the key at mode 600 on
+  Unix).
 - **Views** (`api.rs`): overview, live sessions and any car's telemetry,
   timing, sessions (host, start, stop, restart, broadcast; below), schedule
   (below), players (ping, mute, kick, ban, unban, and removing an AI car from its
@@ -337,13 +375,24 @@ A web page for operators on `[admin] http_bind` / `https_bind` (default
   `car.toml` to `cars/custom/<car name>/`, a track's YAML and its sidecars
   to `tracks/custom/<Stem>/` (sidecars first: the YAML puts it in the
   catalog, and a re-uploaded sidecar is read again by the next session on
-  the track). A file the server cannot parse is refused before anything is
-  replaced, and an upload never takes a loaded car's or track's id unless it
-  is the same custom file again. Players need the same files to race on
+  the track). A `car.toml` or track YAML is parsed from the uploaded bytes
+  before anything is written, so one that does not load never reaches the
+  disk; a `car.toml` is at most 1 MB and a track YAML 16 MB (a sidecar up
+  to the 256 MB request limit). Uploads run one at a time and write with no
+  state lock held, then add the car or track under the lock. An upload
+  never takes a loaded car's or track's id unless it is the same custom file
+  again, never writes over a file that holds another car or track, and a
+  name Windows keeps for a device (`CON`, `NUL`, `COM1`...) is refused. Players need the same files to race on
   them (the client renders from its own content), and the content checksum
   tells them when theirs differ.
 - **Config** edits the `server.toml` the process was started from:
-  validated as at startup, `.bak` kept, atomic write. The keys in
+  validated as at startup, `.bak` kept, atomic write, both at mode 600 on
+  Unix (the file holds tokens). The keys in `config::FILE_ONLY_KEYS` (the
+  content, records, replay, showcase and log folders, every TLS and state
+  file path, `records.webhook_url` and `auth.allow_insecure_network`) are
+  refused with 422 when a save changes them: they are edited in the file on
+  the server's disk, so the dashboard's token cannot point the server's
+  writes or requests elsewhere. The keys in
   `config::LIVE_KEYS` apply as it is saved (`[server]` max_sessions,
   session_timeout_seconds, reconnect_grace_seconds; `[auth]`, read at each
   `Authenticate`; `[logging] level`, unless `RUST_LOG` or `--log-level`
@@ -353,17 +402,21 @@ A web page for operators on `[admin] http_bind` / `https_bind` (default
 - **Restart** (RESTART SERVER on the Config view, `POST /api/server/restart`)
   stops the process and brings it back on the saved file, for the keys a
   save cannot apply. What happens is `[admin] restart`: `respawn` (the
-  default) starts a copy of the process with the same command line and
-  environment, told through `APEXSIM_RESTART_WAIT` to wait (up to 30 s)
-  for the game ports to come free, then shuts this one down as a signal
-  would (every player gets the shutdown notice and is dropped); `exit`
+  default) shuts this process down as a signal would (every player gets the
+  shutdown notice and is dropped), then starts a copy of it with the same
+  command line and environment, told through `APEXSIM_RESTART_WAIT` to wait
+  (up to 30 s) for the game ports to come free; `exit`
   only shuts down, for a supervisor that starts it again (the Docker image
   sets it: `restart: unless-stopped` in the compose file); `off` refuses
   with 409 and hides the button. The page polls `/api/overview` until the
   API answers again and reloads. A copy started by `respawn` inherits the
   console and the standard streams, so a script that waits on the first
   process's output keeps waiting on the copy's.
-- **Bans** match IP or name at `Authenticate` and persist in `bans_file`. A
+- **Bans** match IP or name at `Authenticate` and persist in `bans_file`,
+  written to a file beside it and renamed. A `bans_file` that is there but
+  cannot be read or parsed stops the server at startup with the reason
+  (fix or remove it): loading it as "no bans" would let everyone in and
+  the next ban would write over it. A
   kick sends `Error 403` and closes the connection through the normal
   disconnect path (`TransportLayer::kick_player`).
 - **Mute** (`POST /api/players/<id>/mute`, `/unmute`; the MUTE / UNMUTE
@@ -378,7 +431,7 @@ A web page for operators on `[admin] http_bind` / `https_bind` (default
 Tests: `server/server/tests/all/admin_test.rs` (`a_session_is_run_from_the_dashboard_alone`
 is the end-to-end check). `cargo test --test all
 admin_test::serve_demo_dashboard -- --ignored --nocapture` serves it on 19003/19004
-(token `demo`) over a live AI race.
+(token `demo-dashboard-token`) over a live AI race.
 
 ## Docker
 
@@ -394,15 +447,28 @@ apexsim/server/server/Dockerfile.content -t apexsim-content .`) packs
 and `apexsim/showcase.yml`, and on start replaces the `/content` volume
 with them; the server renders the showcases into `/data/showcase`, which
 survives it. `docker-compose.yml` runs the content job, then the server.
-`docker-entrypoint.sh` seeds `/data/server.toml` from the image on first start
-so the dashboard's edits survive a new container. `server.docker.toml` has
-TLS off and auth `dev`: fine on a LAN, not on the internet.
+`docker-entrypoint.sh` copies `/etc/apexsim/server.toml` (the image's, or the
+deploy script's rendered one mounted over it) to `/data/server.toml` at mode
+600 and records it in `/data/.server.toml.template`. While that template
+stays the same, the copy keeps the dashboard's edits. When it changes, the
+copy is made again and the previous one is kept as `/data/server.toml.bak`.
+`docker-compose.yml` publishes 4938/tcp and 4939/udp on every interface and
+the health port and dashboard on the host's 127.0.0.1 only (publish 4940 to
+offer replays and showcases; reach the dashboard through an ssh tunnel),
+with a 4 GB memory limit, 1024 pids, no capabilities and a capped log.
+`server.docker.toml` has TLS off, auth `dev` and `allow_insecure_network =
+true`: fine on a LAN, not on the internet. Once token auth and TLS are set,
+turn the opt-in off (`APEXSIM_AUTH_ALLOW_INSECURE_NETWORK=false`).
 
 `scripts/deploy_server.ps1` deploys both images to a remote Docker host over
 ssh from `deploy/deploy.user.psd1` (gitignored; start from
 `deploy/deploy.sample.psd1`), rendering `docker-compose.yml` and
 `server.toml` into `build/deploy/`. `-Action deploy|status|logs|restart|stop`,
-`-SkipBuild`, `-SkipServer`, `-SkipContent`, `-DryRun`.
+`-SkipBuild`, `-SkipServer`, `-SkipContent`, `-DryRun`. It uploads
+`server.toml` to `RemoteDir/config/` and the certificate to
+`RemoteDir/certs/`, both mode 700 before anything lands in them, and
+refuses a `TlsFromHost` or a resolved `RemoteDir` that is not a plain
+absolute path.
 
 ## Files the server writes
 
@@ -419,7 +485,9 @@ points table),
 the watched hotlaps' `watch_levels.json` and `watch_ghosts/*.msgpack`,
 and by default the dashboard's `bans.json`, `content.json` (switched-off
 content) and `schedule.json` (a corrupt records file is logged and treated
-as empty). `./replays/`: a replay (`.apxs` plus a `.meta.json`) per finished race,
+as empty, except `bans.json`, which stops the startup, and `drivers.json`,
+which is moved aside). A record's `ghost_file` is read and deleted only as
+a plain file name inside `ghosts/`. `./replays/`: a replay (`.apxs` plus a `.meta.json`) per finished race,
 streamed to `.recording_<session>.blocks` while racing, kept to `[records]
 keep_replays` / `keep_replays_mb` when they are set. `[logging] file_dir` when file
 logging is on.
@@ -457,6 +525,12 @@ spread against the tick's budget. Measure on an idle machine.
 - The dashboard's Config view applies only `config::LIVE_KEYS`; a binding,
   the tick rate, TLS, content folders and the rest need a restart (the save
   says which; RESTART SERVER does it).
+- A dashboard reached by a DNS name answers 421 until the name is in
+  `[admin] host_names`.
+- A server.toml that binds the game ports to `0.0.0.0` with dev auth or
+  without TLS, and lacks `allow_insecure_network = true`, stops at startup
+  (a Docker `/data/server.toml` from before the key is remade from the
+  image's when the image's changes).
 - A `respawn` restart whose copy cannot bind in 30 s starts anyway and
   fails on the taken port like any server: the old process is then gone and
   nothing listens. Something else holding the port is the only way there.

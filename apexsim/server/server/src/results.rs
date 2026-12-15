@@ -13,6 +13,18 @@ use serde::Serialize;
 
 pub use crate::classification::ClassifiedCar;
 
+/// A CSV cell from free text: quoted, its own quotes doubled, and a cell a
+/// spreadsheet would take for a formula (it starts with `=`, `+`, `-`, `@`, a
+/// tab or a carriage return) led by `'`. A player's name is their own text.
+pub(crate) fn csv_cell(text: &str) -> String {
+    let lead = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        "'"
+    } else {
+        ""
+    };
+    format!("\"{lead}{}\"", text.replace('"', "\"\""))
+}
+
 /// A finished race, as written.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RaceResult {
@@ -38,8 +50,7 @@ impl RaceResult {
         );
         let opt = |v: Option<u32>| v.map_or(String::new(), |v| v.to_string());
         for car in &self.cars {
-            // A name is quoted, its own quotes doubled.
-            let name = format!("\"{}\"", car.name.replace('"', "\"\""));
+            let name = csv_cell(&car.name);
             out.push_str(&format!(
                 "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                 car.position,
@@ -53,7 +64,7 @@ impl RaceResult {
                 car.laps_down,
                 car.missed_stops,
                 car.penalty_s,
-                car.class,
+                csv_cell(&car.class),
                 car.class_position
             ));
         }
@@ -117,11 +128,11 @@ mod tests {
         assert_eq!(lines.len(), 4);
         assert_eq!(
             lines[1],
-            "1,\"Rex \"\"T\"\" Thunder\",true,finished,5,80000,400001,,0,false,0,GT3,1"
+            "1,\"Rex \"\"T\"\" Thunder\",true,finished,5,80000,400001,,0,false,0,\"GT3\",1"
         );
         assert_eq!(
             lines[3],
-            "3,\"Max Voltage\",true,retired,2,80000,,,0,false,0,GT3,3"
+            "3,\"Max Voltage\",true,retired,2,80000,,,0,false,0,\"GT3\",3"
         );
         let dir = std::env::temp_dir().join(format!("apexsim_results_{}", std::process::id()));
         let path = result.write(&dir).unwrap();
@@ -131,5 +142,20 @@ mod tests {
         assert!(back["cars"][0].get("gap_ms").is_none(), "left off for none");
         assert!(dir.join("abc_1792200000.csv").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name a spreadsheet would run as a formula is written as text.
+    #[test]
+    fn a_formula_in_a_name_is_written_as_text() {
+        assert_eq!(csv_cell("Rex"), "\"Rex\"");
+        assert_eq!(csv_cell("=HYPERLINK(\"x\")"), "\"'=HYPERLINK(\"\"x\"\")\"");
+        for lead in ["+1", "-1", "@SUM(A1)", "\tx", "\rx"] {
+            assert!(csv_cell(lead).starts_with("\"'"), "{lead:?}");
+        }
+        assert_eq!(
+            csv_cell("A-1"),
+            "\"A-1\"",
+            "only the first character counts"
+        );
     }
 }

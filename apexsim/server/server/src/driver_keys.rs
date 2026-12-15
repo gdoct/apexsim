@@ -12,13 +12,26 @@
 //! claiming the id with another key, or with none, drives without it, as a
 //! client from before profiles does. No accounts and no service: a lost
 //! install is a new driver.
+//!
+//! New bindings are limited: [`MAX_NEW_PER_MINUTE`] a minute across the
+//! server and [`MAX_KEYS`] in all, so one client cannot claim ids by the
+//! thousand before their owners connect. A proof past the limit drives
+//! without its id, as a taken one does. `drivers.json` is written off the
+//! caller's thread when there is a runtime, one write at a time.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
-use tracing::warn;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tracing::{error, warn};
 use uuid::Uuid;
+
+/// New ids bound in any one minute, across the server.
+pub const MAX_NEW_PER_MINUTE: usize = 30;
+/// Ids a server keeps keys for.
+pub const MAX_KEYS: usize = 100_000;
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// What the signature covers, so a proof for one server's challenge and one
 /// id is good for nothing else.
@@ -62,7 +75,8 @@ pub enum Binding {
     New,
     /// The id's own key.
     Known,
-    /// The id belongs to another key on this server.
+    /// The id belongs to another key on this server, or the server takes
+    /// no new key just now (the limits above): it is not this one's.
     Taken,
 }
 
@@ -77,6 +91,8 @@ struct DriversFile {
 struct Inner {
     keys: BTreeMap<Uuid, String>,
     path: Option<PathBuf>,
+    /// When the ids of the last minute were bound, oldest first.
+    recent: std::collections::VecDeque<Instant>,
 }
 
 /// Each driver id's key. Shared, cheap to clone; the default is empty and
@@ -84,20 +100,37 @@ struct Inner {
 #[derive(Clone, Default)]
 pub struct DriverKeys {
     inner: Arc<RwLock<Inner>>,
+    /// Held across a write of `drivers.json`, so writes never interleave
+    /// and the last one holds the newest keys.
+    writing: Arc<Mutex<()>>,
 }
 
 impl DriverKeys {
-    /// Load `path` (a missing file is empty; a corrupt one is logged and
-    /// treated as empty, like the records) and keep writing there.
+    /// Load `path` (a missing file is empty) and keep writing there. A
+    /// corrupt one is logged and moved aside to `drivers.json.corrupt`,
+    /// never written over: its keys can be put back by hand.
     pub fn open(&self, path: impl Into<PathBuf>) {
         let path = path.into();
         let keys = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str::<DriversFile>(&text)
-                .map(|f| f.keys)
-                .unwrap_or_else(|e| {
-                    warn!("Ignoring unreadable driver keys {}: {}", path.display(), e);
+            Ok(text) => match serde_json::from_str::<DriversFile>(&text) {
+                Ok(file) => file.keys,
+                Err(e) => {
+                    let mut aside = path.as_os_str().to_os_string();
+                    aside.push(".corrupt");
+                    let aside = PathBuf::from(aside);
+                    let fate = match std::fs::rename(&path, &aside) {
+                        Ok(()) => format!("moved to {}", aside.display()),
+                        Err(e) => format!("left in place ({e})"),
+                    };
+                    error!(
+                        "Driver keys {} are not readable ({}); starting with none, the file {}",
+                        path.display(),
+                        e,
+                        fate
+                    );
                     BTreeMap::new()
-                }),
+                }
+            },
             Err(_) => BTreeMap::new(),
         };
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
@@ -125,26 +158,70 @@ impl DriverKeys {
             Some(_) => return Binding::Taken,
             None => {}
         }
+        let now = Instant::now();
+        while inner
+            .recent
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= MINUTE)
+        {
+            inner.recent.pop_front();
+        }
+        if inner.recent.len() >= MAX_NEW_PER_MINUTE || inner.keys.len() >= MAX_KEYS {
+            warn!(
+                "Driver {} not bound to its key: {} new ids this minute, {} in all",
+                driver_id,
+                inner.recent.len(),
+                inner.keys.len()
+            );
+            return Binding::Taken;
+        }
+        inner.recent.push_back(now);
         inner.keys.insert(driver_id, key);
-        if let Some(path) = inner.path.clone() {
+        let saving = inner.path.is_some();
+        drop(inner);
+        if saving {
+            self.save_soon();
+        }
+        Binding::New
+    }
+
+    /// Write `drivers.json` on the blocking pool when there is a runtime
+    /// (a bind comes from a connection's task), else here.
+    fn save_soon(&self) {
+        let this = self.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || this.save());
+            }
+            Err(_) => this.save(),
+        }
+    }
+
+    /// Write the keys as they are now, beside and renamed.
+    fn save(&self) {
+        let _one_at_a_time = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        let (path, file) = {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let Some(path) = inner.path.clone() else {
+                return;
+            };
             let file = DriversFile {
                 version: 1,
                 keys: inner.keys.clone(),
             };
-            drop(inner);
-            match serde_json::to_vec_pretty(&file) {
-                Ok(bytes) => {
-                    let tmp = path.with_extension("json.tmp");
-                    if let Err(e) =
-                        std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &path))
-                    {
-                        warn!("Cannot write driver keys {}: {e}", path.display());
-                    }
+            (path, file)
+        };
+        match serde_json::to_vec_pretty(&file) {
+            Ok(bytes) => {
+                let tmp = path.with_extension("json.tmp");
+                if let Err(e) =
+                    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &path))
+                {
+                    warn!("Cannot write driver keys {}: {e}", path.display());
                 }
-                Err(e) => warn!("Cannot encode driver keys: {e}"),
             }
+            Err(e) => warn!("Cannot encode driver keys: {e}"),
         }
-        Binding::New
     }
 
     pub fn len(&self) -> usize {
@@ -226,6 +303,39 @@ mod tests {
         again.open(&path);
         assert_eq!(again.key_of(id).as_deref(), Some("aa11"));
         assert_eq!(again.bind(id, "bb22"), Binding::Taken);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One client cannot claim ids by the thousand: past the minute's
+    /// limit a new id is not bound, while a known one still is.
+    #[test]
+    fn new_bindings_are_limited_per_minute() {
+        let keys = DriverKeys::default();
+        for n in 0..MAX_NEW_PER_MINUTE {
+            assert_eq!(keys.bind(Uuid::from_u128(n as u128), "aa"), Binding::New);
+        }
+        let late = Uuid::from_u128(1_000_000);
+        assert_eq!(keys.bind(late, "aa"), Binding::Taken);
+        assert!(keys.key_of(late).is_none());
+        assert_eq!(keys.bind(Uuid::from_u128(0), "aa"), Binding::Known);
+    }
+
+    /// A drivers.json that does not parse is moved aside, not written over.
+    #[test]
+    fn a_corrupt_file_is_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("apexsim-drivers-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drivers.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let keys = DriverKeys::default();
+        keys.open(&path);
+        assert!(keys.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("drivers.json.corrupt")).unwrap(),
+            "{ not json"
+        );
+        keys.bind(Uuid::from_u128(1), "aa");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("aa"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
