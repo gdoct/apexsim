@@ -277,9 +277,8 @@ pub(crate) async fn tick_sessions(
                 .rewinds
                 .get_mut(session_id)
                 .is_some_and(|rewind| rewind.take_restart_recording());
-        let replay_starting = (prev_state != SessionState::Racing
-            && new_state == SessionState::Racing)
-            || ((phase_started || rewound) && new_state == SessionState::Racing);
+        let replay_starting = new_state == SessionState::Racing
+            && (prev_state != SessionState::Racing || phase_started || rewound);
         let replay_stopping =
             prev_state == SessionState::Racing && new_state == SessionState::Finished;
         let stream_wanted =
