@@ -89,6 +89,21 @@ start node. Heading, slope and station come from the samples. The pipeline's
 `track_path.rs` uses the same spline formula (at 2 m), so the rendered road
 edge and the server's track limits agree.
 
+### Bounds
+
+The server refuses a track past any real one's size, before it expands it
+(`TrackLoader::validate`, `tracks_past_the_size_bounds_are_refused`): a file
+over 16 MB (`MAX_TRACK_FILE_BYTES`), more than 100 000 nodes or raceline
+points, more than 1 024 checkpoints, sectors or spawn points, a node, width,
+raceline point or spawn offset more than 100 km from the origin
+(`apexsim_formats::MAX_COORD_M`, NaN included), a centerline of more than a
+million points or a lap over 1 000 km. The sidecars are held to the same
+100 km: a wall segment, a road mesh vertex or the ground grid's origin past
+it refuses the file, as do a ground grid over 65 536 samples a side and a
+wall or road mesh grid of more than 2^26 entries (walls: 2^24 cells). The
+largest shipped circuit, the 24-hour Nordschleife, is 5 200 nodes in a
+6 km box.
+
 ### Metadata
 
 `country`, `city`, `length_m` (rewritten by `ats-smooth`; the curb sidecar

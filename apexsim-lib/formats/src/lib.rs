@@ -66,6 +66,12 @@ pub const ROAD_MESH_VERSION: u32 = road_mesh::ROAD_MESH_VERSION;
 /// `version` of [`pit::PitSidecar`].
 pub const PIT_SIDECAR_VERSION: u32 = pit::PIT_SIDECAR_VERSION;
 
+/// The farthest any point of a track (a YAML node, a sidecar's vertex,
+/// wall or grid origin) may lie from the track's origin, metres, on any
+/// axis. The largest real circuit stays within 6 km; a reader refuses a file
+/// past this, so a hostile one cannot size grids and buffers from it.
+pub const MAX_COORD_M: f32 = 100_000.0;
+
 /// The path of a track's sidecar of `kind` (`ground`, `curbs`, `walls`,
 /// `road`, `pit`): beside the track file, its stem with
 /// `.<kind>.msgpack` (`Monzarella.yaml` -> `Monzarella.ground.msgpack`).

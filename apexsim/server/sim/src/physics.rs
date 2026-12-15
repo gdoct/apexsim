@@ -1798,6 +1798,7 @@ pub fn update_car_3d(
     // Apply gear and clutch inputs if provided. The box refuses to change
     // direction while the car is still rolling the other way.
     if let Some(gear) = input.gear {
+        let gear = gear_within_box(config, gear);
         let v_long_now = state.vel_x * cos_yaw + state.vel_y * sin_yaw;
         if gear_engages(state.gear, gear, v_long_now) {
             let allowed = protected_gear(state, config, gear);
@@ -2092,6 +2093,7 @@ pub fn update_car_on_grid(
     dt: f32,
 ) {
     if let Some(gear) = input.gear {
+        let gear = gear_within_box(config, gear);
         if gear_engages(state.gear, gear, 0.0) {
             state.gear = gear;
         }
@@ -2102,6 +2104,18 @@ pub fn update_car_on_grid(
     state.brake_input = input.brake;
     state.steering_input = input.steering;
     state.auto_reverse_ticks = 0;
+}
+
+/// The gear a driver's request can select on this car: a gear past the
+/// car's top gear means top gear. The wire lets any gear from -1 to 10
+/// through (`PlayerInputData::sanitized`), whatever box the car has.
+pub fn gear_within_box(config: &CarConfig, requested: i8) -> i8 {
+    let top = config
+        .gear_ratios
+        .len()
+        .saturating_sub(1)
+        .min(i8::MAX as usize) as i8;
+    requested.min(top)
 }
 
 /// The revs the wheels turn the engine at through the gear it is in, not
@@ -5481,6 +5495,41 @@ mod tests {
             decel,
             ticks_in_window
         );
+    }
+
+    #[test]
+    fn a_gear_past_the_top_gear_selects_top_gear_not_reverse() {
+        let config = create_test_config();
+        let top = config.gear_ratios.len() as i8 - 1;
+        assert_eq!(top, 6, "the test car has a six-speed box");
+        let ask_for = |gear: i8| PlayerInputData {
+            gear: Some(gear),
+            ..PlayerInputData::default()
+        };
+        // Every real gear goes in as asked.
+        for gear in -1..=top {
+            assert_eq!(gear_within_box(&config, gear), gear);
+        }
+        assert_eq!(gear_within_box(&config, 9), top);
+
+        // At speed in fifth, "ninth" is sixth: never reverse.
+        let mut state = create_test_car_state();
+        state.vel_x = 40.0;
+        state.speed_mps = 40.0;
+        state.gear = 5;
+        update_car_3d(
+            &mut state,
+            &config,
+            &ask_for(9),
+            &create_test_track(),
+            1.0 / 240.0,
+        );
+        assert_eq!(state.gear, top);
+
+        // On the grid too.
+        let mut state = create_test_car_state();
+        update_car_on_grid(&mut state, &config, &ask_for(9), 1.0 / 240.0);
+        assert_eq!(state.gear, top);
     }
 
     #[test]

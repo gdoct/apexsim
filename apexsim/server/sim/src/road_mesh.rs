@@ -28,6 +28,8 @@
 
 use std::path::{Path, PathBuf};
 
+use apexsim_formats::MAX_COORD_M;
+
 /// The sidecar's types and constants, from the formats crate
 /// (`apexsim-lib/formats/src/road_mesh.rs`): the indexed triangles in the
 /// server frame, each tagged with a [`RoadSurface`] (contact class,
@@ -58,6 +60,9 @@ const CELL_M: f32 = 4.0;
 /// A mesh whose bounding box would need more cells than this at
 /// [`CELL_M`] gets coarser cells instead.
 const MAX_CELLS: f32 = 2_000_000.0;
+/// The most (triangle, cell) entries the grid may hold; a real mesh's
+/// triangles touch one to a few cells each.
+const MAX_ENTRIES: u64 = 1 << 26;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RoadMeshLoadError {
@@ -155,6 +160,15 @@ impl RoadMesh {
                 "non-finite vertex {v:?}"
             )));
         }
+        if let Some(v) = file
+            .vertices
+            .iter()
+            .find(|v| !v.iter().all(|c| c.abs() <= MAX_COORD_M))
+        {
+            return Err(RoadMeshLoadError::Invalid(format!(
+                "vertex {v:?} lies more than {MAX_COORD_M} m from the origin"
+            )));
+        }
         let n = file.vertices.len() as u32;
         if let Some(t) = file.triangles.iter().find(|t| t.iter().any(|&i| i >= n)) {
             return Err(RoadMeshLoadError::Invalid(format!(
@@ -242,13 +256,13 @@ impl RoadMesh {
             starts: vec![0],
             entries: Vec::new(),
         };
-        mesh.build_grid();
+        mesh.build_grid()?;
         Ok(mesh)
     }
 
-    fn build_grid(&mut self) {
+    fn build_grid(&mut self) -> Result<(), RoadMeshLoadError> {
         if self.triangles.is_empty() {
-            return;
+            return Ok(());
         }
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (
             f32::INFINITY,
@@ -293,6 +307,20 @@ impl RoadMesh {
             (c0, c1, r0, r1)
         };
 
+        let total: u64 = self
+            .triangles
+            .iter()
+            .map(|tri| {
+                let (c0, c1, r0, r1) = cell_range(tri);
+                (c1 + 1).saturating_sub(c0) as u64 * (r1 + 1).saturating_sub(r0) as u64
+            })
+            .sum();
+        if total > MAX_ENTRIES {
+            return Err(RoadMeshLoadError::Invalid(format!(
+                "the mesh fills {total} grid entries, more than {MAX_ENTRIES}"
+            )));
+        }
+
         // Two passes: count per cell, then fill in triangle order, which
         // leaves every cell's entries ascending.
         let mut counts = vec![0u32; cols * rows];
@@ -330,6 +358,7 @@ impl RoadMesh {
         self.rows = rows;
         self.starts = starts;
         self.entries = entries;
+        Ok(())
     }
 
     pub fn surfaces(&self) -> &[RoadSurface] {
@@ -647,6 +676,10 @@ mod tests {
         assert!(RoadMesh::from_file(bad).is_err());
         let mut bad = file.clone();
         bad.surfaces[0].friction = -1.0;
+        assert!(RoadMesh::from_file(bad).is_err());
+        // A vertex out at 1e12 m would size the grid from it.
+        let mut bad = file.clone();
+        bad.vertices[1][0] = 1.0e12;
         assert!(RoadMesh::from_file(bad).is_err());
         let empty_mesh = RoadMesh::from_file(empty()).unwrap();
         assert!(empty_mesh.is_empty());
