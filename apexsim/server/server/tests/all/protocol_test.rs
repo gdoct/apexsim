@@ -1097,3 +1097,56 @@ async fn test_an_own_livery_goes_to_the_other_drivers() {
 
     server.shutdown().await;
 }
+
+/// UDP carries `PlayerInput` and the handshake only: a sealed control
+/// message from the bound address is dropped, so it never gets past the
+/// TCP control rate limit. The game loop answers in order, so the reply to
+/// a TCP request sent after the datagrams comes after any reply to them.
+#[tokio::test]
+async fn test_udp_refuses_everything_but_input() {
+    let server = common::start_test_server().await;
+    let mut client = ProtocolTestClient::connect(server.tcp_addr).await;
+    let (udp_token, udp_key, udp_port) =
+        match client.authenticate("UdpControl", PROTOCOL_VERSION).await {
+            ServerMessage::AuthSuccess(data) => (data.udp_token, data.udp_key, data.udp_port),
+            other => panic!("expected AuthSuccess, got {:?}", other),
+        };
+    let mut udp = bind_udp(server.tcp_addr.ip(), &udp_token, &udp_key, udp_port).await;
+
+    let ask = rmp_serde::to_vec_named(&ClientMessage::RequestChampionships).expect("serialize");
+    for _ in 0..5 {
+        udp.send(&ask).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The sentinel: joining a session that does not exist is answered with
+    // an `Error`.
+    client
+        .send(&ClientMessage::JoinSession {
+            session_id: uuid::Uuid::new_v4(),
+        })
+        .await;
+    let mut answered_over_udp = 0;
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            match client.recv().await {
+                ServerMessage::Championships(_) => answered_over_udp += 1,
+                ServerMessage::Error { .. } => return,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the sentinel's Error");
+    assert_eq!(
+        answered_over_udp, 0,
+        "a control message over UDP must not reach the game loop"
+    );
+
+    // The same request over TCP is answered.
+    client.send(&ClientMessage::RequestChampionships).await;
+    client
+        .recv_until(|m| matches!(m, ServerMessage::Championships(_)))
+        .await;
+
+    server.shutdown().await;
+}

@@ -177,3 +177,103 @@ async fn test_pre_auth_messages_dropped() {
         .expect("connection closed unexpectedly");
     assert!(matches!(response, ServerMessage::AuthSuccess(_)));
 }
+
+fn authenticate_msg(token: &str, name: &str) -> ClientMessage {
+    ClientMessage::Authenticate {
+        token: token.to_string(),
+        player_name: name.to_string(),
+        protocol_version: apexsim_server::network::PROTOCOL_VERSION,
+        resume_token: None,
+        driver_id: None,
+        driver_key: None,
+    }
+}
+
+/// One login per connection: a second `Authenticate` is answered with an
+/// `Error` and makes no second player.
+#[tokio::test]
+async fn test_second_authenticate_is_refused() {
+    let server = common::start_test_server().await;
+    let mut stream = TcpStream::connect(server.tcp_addr).await.unwrap();
+
+    send_msg(&mut stream, &authenticate_msg("anything", "Once")).await;
+    let first = timeout(Duration::from_secs(5), recv_msg(&mut stream))
+        .await
+        .expect("timed out waiting for auth response")
+        .expect("connection closed unexpectedly");
+    assert!(matches!(first, ServerMessage::AuthSuccess(_)));
+
+    send_msg(&mut stream, &authenticate_msg("anything", "Twice")).await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match recv_msg(&mut stream).await {
+                Some(ServerMessage::Error { code, .. }) => {
+                    assert_eq!(code, 409);
+                    return;
+                }
+                Some(ServerMessage::AuthSuccess(_)) => {
+                    panic!("a second Authenticate made a second player")
+                }
+                Some(_) => continue,
+                None => panic!("connection closed unexpectedly"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the refusal");
+}
+
+/// Before login a frame is capped well below the logged-in limit: a big
+/// length prefix closes the connection before anything is allocated.
+#[tokio::test]
+async fn test_big_frame_before_login_closes_the_connection() {
+    let server = common::start_test_server().await;
+    let mut stream = TcpStream::connect(server.tcp_addr).await.unwrap();
+
+    stream.write_all(&(500_000u32).to_be_bytes()).await.unwrap();
+    stream.write_all(&[0u8; 1024]).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let closed = timeout(Duration::from_secs(5), async {
+        let mut buf = [0u8; 1];
+        stream.read(&mut buf).await
+    })
+    .await;
+    assert!(
+        matches!(closed, Ok(Ok(0)) | Ok(Err(_))),
+        "an oversized pre-login frame must close the connection"
+    );
+}
+
+/// Wrong tokens are counted per address: after a few the address is
+/// refused for a while, even with the right token.
+#[tokio::test]
+async fn test_repeated_bad_tokens_lock_the_address_out() {
+    let server = start_token_server(vec!["secret123".to_string()]).await;
+    for _ in 0..5 {
+        let mut stream = TcpStream::connect(server.tcp_addr).await.unwrap();
+        send_msg(&mut stream, &authenticate_msg("wrong", "Guesser")).await;
+        let response = timeout(Duration::from_secs(5), recv_msg(&mut stream))
+            .await
+            .expect("timed out waiting for auth response");
+        assert!(
+            matches!(response, Some(ServerMessage::AuthFailure { .. }) | None),
+            "a wrong token must not authenticate, got {:?}",
+            response
+        );
+    }
+
+    let mut stream = TcpStream::connect(server.tcp_addr).await.unwrap();
+    send_msg(&mut stream, &authenticate_msg("secret123", "Guesser")).await;
+    let response = timeout(Duration::from_secs(5), recv_msg(&mut stream))
+        .await
+        .expect("timed out waiting for auth response");
+    match response {
+        Some(ServerMessage::AuthFailure { reason }) => assert!(
+            reason.contains("too many failed logins"),
+            "unexpected reason: {}",
+            reason
+        ),
+        other => panic!("a locked-out address must be refused, got {:?}", other),
+    }
+}
