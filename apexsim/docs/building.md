@@ -227,10 +227,14 @@ existed would not link it otherwise.
 
 ### CI
 
-`.github/workflows/ci.yml` runs on every push to `main` and every pull
-request; a newer push to the same branch or pull request cancels the run
+`.github/workflows/ci.yml` runs on every push to `main` or `master` and every
+pull request; a newer push to the same branch or pull request cancels the run
 before it. Every job checks out the whole repository (the code jobs read the
-content), and none is filtered by path.
+content), and none is filtered by path. Its token may only read the
+repository (`permissions: contents: read`). Every workflow's `uses:` names a
+commit SHA, with the tag it was taken from in a trailing comment; Dependabot
+(`.github/dependabot.yml`: every Cargo lock file, the GitHub Actions and the
+server's Docker base images) moves both.
 
 - `sim` (Ubuntu, in `server/sim/`): `cargo fmt --check`, `cargo clippy
   --all-targets -- -D warnings`, then `cargo test --no-fail-fast` at
@@ -265,11 +269,13 @@ content), and none is filtered by path.
   CI, and nothing builds the client's copy of the physics library there.
 
 `.github/workflows/dependabot-auto-merge.yml` runs when CI finishes on a
-Dependabot pull request: if CI passed on the pull request's current commit
-and the title's version change is a patch or minor one (below 1.0, a patch
-only), it approves and squash-merges it. It builds nothing itself, and `main`
-has no required checks, so this ordering is what keeps an untested update
-out.
+Dependabot pull request: if CI passed on the pull request's current commit,
+that commit is its only one, authored by Dependabot and signed by GitHub, and
+the metadata block in its message names only patch or minor updates (below
+1.0 a patch only, below 0.1 none), it approves and squash-merges it at that
+commit. The pull request's title, which anyone with write access can edit,
+decides nothing. It builds nothing itself, and `main` has no required checks,
+so this ordering is what keeps an untested update out.
 
 ## Formats (`apexsim-lib/formats`)
 

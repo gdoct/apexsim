@@ -31,24 +31,51 @@ jobs:
         run: |
           set -euo pipefail
           pr=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open \
-                 --json number,title,headRefOid,author \
+                 --json number,headRefOid,author,commits \
                  -q '.[] | select(.author.login == "app/dependabot")')
           if [ -z "$pr" ]; then echo "no open Dependabot pull request on $BRANCH"; exit 0; fi
           number=$(jq -r .number <<<"$pr")
-          title=$(jq -r .title <<<"$pr")
           head=$(jq -r .headRefOid <<<"$pr")
+          commits=$(jq -r '.commits | length' <<<"$pr")
           if [ "$head" != "$TESTED_SHA" ]; then
             echo "#$number moved on since CI tested $TESTED_SHA; its own run decides"; exit 0
           fi
-          # "Bump <crate> from <old> to <new> in <dir>": a patch or minor bump
-          # keeps the major version (and, below 1.0, the minor, which cargo
-          # treats as breaking).
-          old=$(sed -nE 's/.* from ([0-9][0-9.]*) to .*/\1/p' <<<"$title")
-          new=$(sed -nE 's/.* to ([0-9][0-9.]*).*/\1/p' <<<"$title")
-          IFS=. read -r om on _ <<<"$old"
-          IFS=. read -r nm nn _ <<<"$new"
-          if [ -z "$old" ] || [ -z "$new" ] || [ "$om" != "$nm" ] || { [ "$om" = 0 ] && [ "$on" != "$nn" ]; }; then
-            echo "#$number ($title) is not a patch or minor bump: left for a person"; exit 0
+          # The size of the bump comes from the tested commit itself, not from
+          # the pull request's title (which anyone with write access can edit):
+          # one commit, authored by Dependabot and signed by GitHub, whose
+          # message carries Dependabot's metadata block:
+          #   updated-dependencies:
+          #   - dependency-name: serde_json
+          #     dependency-version: 1.0.157
+          #     update-type: version-update:semver-patch
+          commit=$(gh api "repos/$REPO/commits/$TESTED_SHA")
+          verified=$(jq -r .commit.verification.verified <<<"$commit")
+          author=$(jq -r '.author.login // ""' <<<"$commit")
+          if [ "$commits" != 1 ] || [ "$verified" != true ] || [ "$author" != "dependabot[bot]" ]; then
+            echo "#$number is not a single signed Dependabot commit: left for a person"; exit 0
+          fi
+          # A patch or minor bump of every dependency it names keeps the major
+          # version; below 1.0 cargo treats the minor (and below 0.1 the patch)
+          # as breaking, so those wait for a person too.
+          verdict=$(jq -r .commit.message <<<"$commit" | awk '
+            /^updated-dependencies:$/ { inside = 1; next }
+            /^\.\.\.$/ { inside = 0 }
+            !inside { next }
+            /^- dependency-name:/ { n++ }
+            /^  dependency-version:/ { v[n] = $2 }
+            /^  update-type:/ { t[n] = $2 }
+            END {
+              if (n == 0) { print "no"; exit }
+              for (i = 1; i <= n; i++) {
+                if (v[i] == "") { print "no"; exit }
+                if (t[i] == "version-update:semver-patch" && v[i] !~ /^v?0\.0\./) continue
+                if (t[i] == "version-update:semver-minor" && v[i] !~ /^v?0\./) continue
+                print "no"; exit
+              }
+              print "yes"
+            }')
+          if [ "$verdict" != yes ]; then
+            echo "#$number is not a patch or minor bump: left for a person"; exit 0
           fi
           gh pr review --repo "$REPO" --approve "$number"
-          gh pr merge --repo "$REPO" --squash "$number"
+          gh pr merge --repo "$REPO" --squash --match-head-commit "$TESTED_SHA" "$number"

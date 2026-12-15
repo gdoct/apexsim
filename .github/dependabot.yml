@@ -30,7 +30,7 @@ updates:
       - "rust"
 
   - package-ecosystem: "cargo"
-    directory: "/cli-game"
+    directory: "/apexsim/server/ffi"
     schedule:
       interval: "weekly"
     labels:
@@ -52,3 +52,20 @@ updates:
     labels:
       - "dependencies"
       - "rust"
+
+  # The workflows' actions, pinned to commit SHAs with the tag in a comment:
+  # Dependabot moves the SHA and the comment together.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+
+  # The server and content images' base images (Dockerfile, Dockerfile.content).
+  - package-ecosystem: "docker"
+    directory: "/apexsim/server/server"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"

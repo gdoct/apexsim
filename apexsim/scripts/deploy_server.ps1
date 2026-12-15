@@ -87,6 +87,15 @@ if ($s.TlsCert) {
 }
 if ($s.ContainerUser -ne 'auto' -and $s.ContainerUser -notmatch '^\d+:\d+$') { Fail "ContainerUser must be 'auto' or 'uid:gid'." }
 if ($s.Project -notmatch '^[a-z0-9][a-z0-9_-]*$') { Fail 'Project must be lowercase letters, digits, - and _.' }
+# These two land in a script root runs and in a systemd timer: a plain path
+# and a calendar spec, with no quote, `$, ; or newline to break out of them
+# (\z, not $: .NET's $ also matches before a final newline).
+if ($s.TlsFromHost -and $s.TlsFromHost -notmatch '^/[A-Za-z0-9._/@+-]+\z') {
+    Fail 'TlsFromHost must be an absolute path of letters, digits and . _ / @ + - only.'
+}
+if ($s.TlsSyncCalendar -notmatch '^[A-Za-z0-9*:.,/~ -]+\z') {
+    Fail 'TlsSyncCalendar must be a systemd calendar spec (letters, digits, spaces and * : . , / ~ -).'
+}
 
 $healthBind = $s.HealthBind
 if (-not $healthBind) { $healthBind = $s.BindAddress }
@@ -210,7 +219,7 @@ foreach ($k in $vars.Keys) { $y.Add("      ${k}: $(Yaml $vars[$k])") }
 $y.Add('    volumes:')
 $y.Add('      - apexsim-content:/content:ro')
 $y.Add('      - ./data:/data')
-$y.Add('      - ./server.toml:/etc/apexsim/server.toml:ro')
+$y.Add('      - ./config/server.toml:/etc/apexsim/server.toml:ro')
 if ($tls) {
     $y.Add('      - ./certs/fullchain.pem:/certs/fullchain.pem:ro')
     $y.Add('      - ./certs/privkey.pem:/certs/privkey.pem:ro')
@@ -280,9 +289,16 @@ foreach ($img in $images) {
 # ---- configure -------------------------------------------------------------
 
 Step 'Uploading configuration'
-Invoke-Remote "mkdir -p $remote/data $remote/certs"
-& scp @scpArgs (Join-Path $outDir 'docker-compose.yml') (Join-Path $outDir 'server.toml') "${target}:$remoteScp/"
+# server.toml holds the tokens and certs/ the TLS key, and scp creates files at
+# the remote umask: both folders are mode 700 before anything lands in them.
+# The container mounts the files themselves, so the folders' mode does not
+# keep its user out. The server reads the config through the entrypoint,
+# which copies it into data/ again whenever this file changes.
+Invoke-Remote "umask 077 && mkdir -p $remote/data $remote/certs $remote/config && chmod 700 $remote/certs $remote/config"
+& scp @scpArgs (Join-Path $outDir 'docker-compose.yml') "${target}:$remoteScp/"
 if ($LASTEXITCODE -ne 0) { Fail 'scp of the compose file failed.' }
+& scp @scpArgs (Join-Path $outDir 'server.toml') "${target}:$remoteScp/config/server.toml"
+if ($LASTEXITCODE -ne 0) { Fail 'scp of server.toml failed.' }
 
 if ($s.TlsCert) {
     & scp @scpArgs $s.TlsCert "${target}:$remoteScp/certs/fullchain.pem"
@@ -297,6 +313,7 @@ if ($s.TlsCert) {
 $uidgid = $s.ContainerUser
 if ($uidgid -eq 'auto') { $uidgid = Get-Remote 'echo "$(id -u):$(id -g)"' }
 $uid, $gid = $uidgid.Split(':')
+if ("$uid" -notmatch '^\d+\z' -or "$gid" -notmatch '^\d+\z') { Fail "Container user is not uid:gid: $uidgid" }
 
 if ($s.TlsFromHost) {
     # A certificate another program already keeps renewed on the host (certbot,
@@ -307,6 +324,7 @@ if ($s.TlsFromHost) {
     $src = $s.TlsFromHost.TrimEnd('/')
     # root's shell must not expand ~ to root's home: use the absolute path
     $abs = Get-Remote "cd $remote && pwd"
+    if ($abs -notmatch '^/[A-Za-z0-9._/@+-]+\z') { Fail "RemoteDir resolves to ${abs}: use a path of letters, digits and . _ / @ + - only." }
     $sync = @"
 #!/bin/sh
 # Rendered by scripts/deploy_server.ps1. Runs as root (systemd timer).
@@ -361,6 +379,9 @@ Invoke-Remote "printf 'APEXSIM_UID=%s\nAPEXSIM_GID=%s\n' $uid $gid > $remote/.en
 Step 'Starting the stack'
 if ($s.Transfer -eq 'registry') { Invoke-Remote "$cd && $compose pull" }
 Invoke-Remote "$cd && $compose up -d --remove-orphans"
+# Earlier deploys kept the config beside the compose file, readable at the
+# remote umask; the running stack no longer mounts it.
+Invoke-Remote "rm -f $remote/server.toml"
 
 Step 'Waiting for the server to report healthy'
 $wait = "for i in `$(seq 1 45); do st=`$(docker inspect -f '{{.State.Health.Status}}' $($s.Project)-server 2>/dev/null); " +
