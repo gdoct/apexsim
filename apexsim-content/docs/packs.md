@@ -48,7 +48,14 @@ installer.
 | `files` | every other file with `sha256:<hex>` |
 
 A reader refuses a pack whose levels fall outside what it reads
-(`Reads::current`), naming the format, before it writes anything.
+(`Reads::current`), naming the format, before it writes anything. Before
+that, and before any other file of the pack is read, the manifest itself is
+checked (`PackManifest::check`): `folder` is letters, digits, `-` and `_`;
+`version` the same with `.` (not first, never `..`); and `files` names at
+least one file, since `folder` and `version` name the folders an install
+empties and the kept pack's file. No file unpacks past 1 GiB nor a pack past
+2 GiB, whatever the zip says of its sizes (`MAX_ENTRY_BYTES`,
+`MAX_PACK_BYTES`), and `pack.json` past 1 MiB.
 
 ## Building one
 
@@ -115,7 +122,9 @@ A track is baked before it is packed (a release has no pipeline): its
 `curbs`, `walls`, `road`, `pit`) is a warning on that track.
 
 A whole pack is refused for a path that is absolute or climbs out with
-`..`, two items of one kind and name, and no item at all. One item cannot
+`..`, a file larger than 1 GiB (`MAX_ENTRY_BYTES`), two items of one kind
+and name, and no item at all; a file that unpacks past the size its zip
+states fails where it is read or written. One item cannot
 be installed, while the rest of the pack can, when its name is not
 letters, digits, `-` and `_` (or starts with `_`), a track has no
 `.uemesh`, a track is named as a shipped track, or a car `id` or

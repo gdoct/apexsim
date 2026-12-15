@@ -2,7 +2,10 @@
 //! pack's bytes are made and checked, for the content's builder
 //! (`ats-pack`) and the code's installer (`apexsim-server content`).
 
-use super::{safe_entry, PackManifest, MANIFEST_NAME};
+use super::{
+    read_limited, safe_entry, PackManifest, MANIFEST_NAME, MAX_ENTRY_BYTES, MAX_MANIFEST_BYTES,
+    MAX_PACK_BYTES,
+};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -74,6 +77,8 @@ pub fn write(
         }
         manifest.files.insert(name.clone(), sha256(bytes));
     }
+    // The same check `read` and `install` run: never build a pack they refuse.
+    manifest.check().map_err(PackError::Manifest)?;
     let file = std::fs::File::create(path)?;
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default()
@@ -97,11 +102,12 @@ pub fn write(
 fn manifest_of<R: Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
 ) -> Result<PackManifest, PackError> {
-    let mut text = String::new();
-    zip.by_name(MANIFEST_NAME)
-        .map_err(|_| PackError::Manifest("missing".into()))?
-        .read_to_string(&mut text)?;
-    serde_json::from_str(&text).map_err(|e| PackError::Manifest(e.to_string()))
+    let entry = zip
+        .by_name(MANIFEST_NAME)
+        .map_err(|_| PackError::Manifest("missing".into()))?;
+    let bytes = read_limited(entry, MAX_MANIFEST_BYTES)?
+        .ok_or_else(|| PackError::Manifest("larger than a manifest may be".into()))?;
+    serde_json::from_slice(&bytes).map_err(|e| PackError::Manifest(e.to_string()))
 }
 
 /// A pack's manifest alone.
@@ -111,12 +117,17 @@ pub fn read_manifest(path: &Path) -> Result<PackManifest, PackError> {
 }
 
 /// A pack's manifest and every file, each checked against the manifest's
-/// hash and against where a pack of its kind may write. Nothing else is
-/// in the zip, and nothing the manifest names is missing.
+/// hash and against where a pack of its kind may write. The manifest is
+/// checked first ([`PackManifest::check`]); nothing else is in the zip,
+/// nothing the manifest names is missing, and no file unpacks past
+/// [`MAX_ENTRY_BYTES`] (nor the whole past [`MAX_PACK_BYTES`]), whatever
+/// the zip says of its sizes.
 pub fn read(path: &Path) -> Result<(PackManifest, PackFiles), PackError> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
     let manifest = manifest_of(&mut zip)?;
+    manifest.check().map_err(PackError::Manifest)?;
     let mut files = Vec::new();
+    let mut total = 0u64;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
         let name = entry.name().to_string();
@@ -131,8 +142,13 @@ pub fn read(path: &Path) -> Result<(PackManifest, PackFiles), PackError> {
         let Some(expected) = manifest.files.get(&name) else {
             return Err(PackError::Content(format!("{name}: not in pack.json")));
         };
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut bytes)?;
+        let limit = MAX_ENTRY_BYTES.min(MAX_PACK_BYTES - total);
+        let Some(bytes) = read_limited(&mut entry, limit)? else {
+            return Err(PackError::Content(format!(
+                "{name}: unpacks past what a pack may hold"
+            )));
+        };
+        total += bytes.len() as u64;
         if sha256(&bytes) != *expected {
             return Err(PackError::Content(format!(
                 "{name}: does not match its hash"
@@ -193,6 +209,39 @@ mod tests {
         assert_eq!(m, written);
         assert_eq!(files.len(), 2);
         assert_eq!(read_manifest(&a).unwrap().folder, "Spa");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pack_with_no_files_or_a_path_for_a_folder_is_refused_on_reading() {
+        let dir = std::env::temp_dir().join(format!("apexsim-pack-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.apxpack");
+        for (folder, version) in [
+            ("../../victim", "1"),
+            ("Spa", "1/../../../victim"),
+            ("Spa", "2026.10.1"),
+        ] {
+            let m = PackManifest {
+                folder: folder.into(),
+                version: version.into(),
+                ..manifest()
+            };
+            // The writer refuses such a pack; a hostile one is made by hand.
+            assert!(matches!(
+                write(&path, m.clone(), &[]),
+                Err(PackError::Manifest(_))
+            ));
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            zip.start_file(MANIFEST_NAME, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&serde_json::to_vec(&m).unwrap()).unwrap();
+            zip.finish().unwrap();
+            assert!(
+                matches!(read(&path), Err(PackError::Manifest(_))),
+                "{folder} {version}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

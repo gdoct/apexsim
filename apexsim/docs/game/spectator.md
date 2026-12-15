@@ -130,6 +130,14 @@ next.
 `Roster`, `Path`, `TrackSectors` event: what `info` and the client's catalog
 scan read), the blocks, a plain `Index`, and a u64 offset of the index as the
 trailer. A live stream is the same records without blocks and index.
+A reader trusts none of the file's numbers: every offset and length is
+checked against the bytes (`StreamFile::from_bytes`, `block`), an array's
+count against the bytes left, a value skipped for a newer writer goes 32
+containers deep at most, a block inflates to 64 MiB at most and a whole
+file (`records`, `content`) to 1 GiB; past any of these the file is
+malformed, never a panic. The server reads each showcase at startup behind
+a panic boundary as well (`showcase::read_entry`), so one bad file is left
+out with a warning.
 
 Version 2 (`FILE_VERSION`, what the server, `apexsim-replay` and the physics
 library write) holds `ColumnBlock`s of `BLOCK_SECONDS` (10 s) each; version 1 (what

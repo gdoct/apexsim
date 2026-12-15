@@ -184,10 +184,17 @@ mod wr {
 struct Rd<'a>(&'a [u8]);
 
 impl<'a> Rd<'a> {
+    /// An array's length. Every element takes at least a byte, so a
+    /// length past the bytes left is refused here, before anything is set
+    /// aside for it.
     fn array(&mut self) -> Result<usize, StreamError> {
-        rmp::decode::read_array_len(&mut self.0)
+        let n = rmp::decode::read_array_len(&mut self.0)
             .map(|n| n as usize)
-            .map_err(|e| StreamError::Malformed(format!("array: {e}")))
+            .map_err(|e| StreamError::Malformed(format!("array: {e}")))?;
+        if n > self.0.len() {
+            return malformed(format!("array of {n} with {} bytes left", self.0.len()));
+        }
+        Ok(n)
     }
     fn uint(&mut self) -> Result<u64, StreamError> {
         rmp::decode::read_int(&mut self.0).map_err(|e| StreamError::Malformed(format!("uint: {e}")))
@@ -237,15 +244,23 @@ impl<'a> Rd<'a> {
     /// `known` of.
     fn skip_rest(&mut self, len: usize, known: usize) -> Result<(), StreamError> {
         for _ in known..len {
-            skip_value(&mut self.0)?;
+            skip_value(&mut self.0, 0)?;
         }
         Ok(())
     }
 }
 
-/// Step over one MessagePack value of any kind.
-fn skip_value(input: &mut &[u8]) -> Result<(), StreamError> {
+/// How deep [`skip_value`] follows arrays and maps inside arrays and maps:
+/// far past anything a writer appends, short of the stack.
+const MAX_SKIP_DEPTH: usize = 32;
+
+/// Step over one MessagePack value of any kind, `depth` containers down.
+fn skip_value(input: &mut &[u8], depth: usize) -> Result<(), StreamError> {
     use rmp::Marker;
+    if depth > MAX_SKIP_DEPTH {
+        return malformed("values nested too deep");
+    }
+    let inner = depth + 1;
     let marker = rmp::decode::read_marker(input)
         .map_err(|_| StreamError::Malformed("truncated value".into()))?;
     let skip = |n: usize, input: &mut &[u8]| -> Result<(), StreamError> {
@@ -286,23 +301,23 @@ fn skip_value(input: &mut &[u8]) -> Result<(), StreamError> {
             let n = be(4, input)?;
             skip(n, input)
         }
-        Marker::FixArray(n) => (0..n).try_for_each(|_| skip_value(input)),
+        Marker::FixArray(n) => (0..n).try_for_each(|_| skip_value(input, inner)),
         Marker::Array16 => {
             let n = be(2, input)?;
-            (0..n).try_for_each(|_| skip_value(input))
+            (0..n).try_for_each(|_| skip_value(input, inner))
         }
         Marker::Array32 => {
             let n = be(4, input)?;
-            (0..n).try_for_each(|_| skip_value(input))
+            (0..n).try_for_each(|_| skip_value(input, inner))
         }
-        Marker::FixMap(n) => (0..n as usize * 2).try_for_each(|_| skip_value(input)),
+        Marker::FixMap(n) => (0..n as usize * 2).try_for_each(|_| skip_value(input, inner)),
         Marker::Map16 => {
             let n = be(2, input)?;
-            (0..n * 2).try_for_each(|_| skip_value(input))
+            (0..n.saturating_mul(2)).try_for_each(|_| skip_value(input, inner))
         }
         Marker::Map32 => {
             let n = be(4, input)?;
-            (0..n * 2).try_for_each(|_| skip_value(input))
+            (0..n.saturating_mul(2)).try_for_each(|_| skip_value(input, inner))
         }
         other => malformed(format!("unsupported value {other:?}")),
     }
@@ -1443,7 +1458,7 @@ impl StreamEvent {
                 event
             }
             other => {
-                skip_value(&mut rd.0)?;
+                skip_value(&mut rd.0, 0)?;
                 EventKind::Unknown(other)
             }
         };
@@ -1980,7 +1995,7 @@ impl StreamState {
                 }
                 let sector_m = rd.uint()? as u16;
                 let count = rd.array()?;
-                let mut sectors = Vec::with_capacity(count);
+                let mut sectors = Vec::with_capacity(count.min(1 << 10));
                 for _ in 0..count {
                     let pair = rd.array()?;
                     if pair < 2 {
@@ -2072,12 +2087,22 @@ fn deflate(raw: &[u8]) -> Result<Vec<u8>, StreamError> {
     Ok(encoder.finish()?)
 }
 
+/// The most one block inflates to: far past a block's ten seconds of
+/// records, short of what a hostile file could make a reader hold.
+const MAX_BLOCK_INFLATED: usize = 64 << 20;
+/// The most a whole file inflates to ([`StreamFile::records`],
+/// [`StreamFile::content`]).
+const MAX_FILE_INFLATED: usize = 1 << 30;
+
 fn inflate(zlib: &[u8], size_hint: u32) -> Result<Vec<u8>, StreamError> {
     // A corrupt length must not allocate the moon.
-    let mut raw = Vec::with_capacity((size_hint as usize).min(64 << 20));
+    let mut raw = Vec::with_capacity((size_hint as usize).min(MAX_BLOCK_INFLATED));
     flate2::read::ZlibDecoder::new(zlib)
-        .take(64 << 20)
+        .take(MAX_BLOCK_INFLATED as u64 + 1)
         .read_to_end(&mut raw)?;
+    if raw.len() > MAX_BLOCK_INFLATED {
+        return malformed("a block inflates past its limit");
+    }
     Ok(raw)
 }
 
@@ -2167,7 +2192,7 @@ impl ColumnBlock {
     /// The bodies framed back to back, as a [`Block`] inflates to: what the
     /// client's codec takes from the physics library (`apx_stream_block_raw`).
     pub fn raw(&self) -> Result<Vec<u8>, StreamError> {
-        let mut raw = Vec::with_capacity(self.raw_len as usize);
+        let mut raw = Vec::with_capacity((self.raw_len as usize).min(MAX_BLOCK_INFLATED));
         for body in self.bodies()? {
             raw.extend_from_slice(&(body.len() as u32).to_be_bytes());
             raw.extend_from_slice(&body);
@@ -2189,7 +2214,7 @@ pub fn split_framed(mut raw: &[u8]) -> Result<Vec<Vec<u8>>, StreamError> {
             return malformed("truncated record length");
         }
         let len = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-        if raw.len() < 4 + len {
+        if raw.len() - 4 < len {
             return malformed("truncated record");
         }
         bodies.push(raw[4..4 + len].to_vec());
@@ -2577,16 +2602,10 @@ impl StreamFile {
             });
         }
         let trailer = bytes.len() - 8;
-        let index_offset = u64::from_be_bytes(bytes[trailer..].try_into().unwrap()) as usize;
-        let read_at = |offset: usize| -> Result<(&[u8], usize), StreamError> {
-            if offset + 4 > trailer {
-                return malformed("record past the end of the file");
-            }
-            let len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
-            if offset + 4 + len > trailer {
-                return malformed("record past the end of the file");
-            }
-            Ok((&bytes[offset + 4..offset + 4 + len], offset + 4 + len))
+        let index_offset = u64::from_be_bytes(bytes[trailer..].try_into().unwrap());
+        let read_at = |offset: u64| -> Result<(&[u8], usize), StreamError> {
+            framed_at(&bytes[..trailer], offset)
+                .ok_or_else(|| StreamError::Malformed("record past the end of the file".into()))
         };
 
         let Record::Index(index) = Record::decode(read_at(index_offset)?.0)? else {
@@ -2597,9 +2616,9 @@ impl StreamFile {
         let mut roster = None;
         let mut path = None;
         let mut preamble = Vec::new();
-        let mut offset = 6;
-        while offset < index_offset {
-            let (body, next) = read_at(offset)?;
+        let mut offset = 6usize;
+        while (offset as u64) < index_offset {
+            let (body, next) = read_at(offset as u64)?;
             if is_block(record_type(body)) {
                 break;
             }
@@ -2635,15 +2654,9 @@ impl StreamFile {
             .blocks
             .get(i)
             .ok_or_else(|| StreamError::Malformed(format!("no block {i}")))?;
-        let offset = entry.offset as usize;
-        if offset + 4 > self.bytes.len() {
-            return malformed("block past the end of the file");
-        }
-        let len = u32::from_be_bytes(self.bytes[offset..offset + 4].try_into().unwrap()) as usize;
-        if offset + 4 + len > self.bytes.len() {
-            return malformed("block past the end of the file");
-        }
-        match Record::decode(&self.bytes[offset + 4..offset + 4 + len])? {
+        let (body, _) = framed_at(&self.bytes, entry.offset)
+            .ok_or_else(|| StreamError::Malformed("block past the end of the file".into()))?;
+        match Record::decode(body)? {
             Record::Block(block) => block.bodies(),
             Record::ColumnBlock(block) => block.bodies(),
             _ => malformed("the index does not point at a block"),
@@ -2661,8 +2674,11 @@ impl StreamFile {
     /// Every timed record body, in order: the whole file inflated.
     pub fn records(&self) -> Result<Vec<Vec<u8>>, StreamError> {
         let mut all = Vec::new();
+        let mut inflated = 0usize;
         for i in 0..self.block_count() {
-            all.extend(self.block(i)?);
+            let bodies = self.block(i)?;
+            inflated = add_inflated(inflated, &bodies)?;
+            all.extend(bodies);
         }
         Ok(all)
     }
@@ -2681,9 +2697,12 @@ impl StreamFile {
     /// roster change) takes the tick of the record before it.
     pub fn content(&self) -> Result<StreamContent, StreamError> {
         let mut records = Vec::new();
+        let mut inflated = 0usize;
         for (i, entry) in self.index.blocks.iter().enumerate() {
             let mut tick = entry.first_tick;
-            for body in self.block(i)? {
+            let bodies = self.block(i)?;
+            inflated = add_inflated(inflated, &bodies)?;
+            for body in bodies {
                 tick = record_tick(&body).unwrap_or(tick);
                 records.push((tick, body));
             }
@@ -2696,6 +2715,27 @@ impl StreamFile {
             records,
         })
     }
+}
+
+/// The record at `offset` of `bytes` (`[u32 length][body]`): its body and
+/// the offset after it, or `None` when any of it lies past the end.
+fn framed_at(bytes: &[u8], offset: u64) -> Option<(&[u8], usize)> {
+    let offset = usize::try_from(offset).ok()?;
+    let start = offset.checked_add(4)?;
+    let len = u32::from_be_bytes(bytes.get(offset..start)?.try_into().ok()?) as usize;
+    let end = start.checked_add(len)?;
+    Some((bytes.get(start..end)?, end))
+}
+
+/// `so_far` and the bytes of `bodies`, or an error past [`MAX_FILE_INFLATED`].
+fn add_inflated(so_far: usize, bodies: &[Vec<u8>]) -> Result<usize, StreamError> {
+    let total = bodies
+        .iter()
+        .fold(so_far, |sum, b| sum.saturating_add(4 + b.len()));
+    if total > MAX_FILE_INFLATED {
+        return malformed("the file inflates past its limit");
+    }
+    Ok(total)
 }
 
 // --- The encoder ------------------------------------------------------------------
@@ -3783,6 +3823,52 @@ mod tests {
         assert_eq!(old.preamble, new.preamble);
         assert_eq!(old.records().unwrap(), new.records().unwrap());
         assert!(content.to_bytes_version(3).is_err());
+    }
+
+    /// A hostile file is refused, never a panic or an allocation it names.
+    #[test]
+    fn a_hostile_file_is_refused_not_a_panic() {
+        // The audit's 78 bytes: magic, version 2, a trailer of 2^64 - 2.
+        let mut bytes = FILE_MAGIC.to_vec();
+        bytes.extend_from_slice(&2u16.to_be_bytes());
+        bytes.extend_from_slice(&[0u8; 64]);
+        bytes.extend_from_slice(&(u64::MAX - 1).to_be_bytes());
+        assert_eq!(bytes.len(), 78);
+        assert!(StreamFile::from_bytes(bytes).is_err());
+
+        // A trailer that points at a length running past the end.
+        let mut bytes = FILE_MAGIC.to_vec();
+        bytes.extend_from_slice(&2u16.to_be_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+        bytes.extend_from_slice(&6u64.to_be_bytes());
+        assert!(StreamFile::from_bytes(bytes).is_err());
+
+        // An index entry that points anywhere.
+        let mut file = StreamFile::from_bytes(sample_content().to_bytes().unwrap()).unwrap();
+        for offset in [u64::MAX, u64::MAX - 3, file.file_len() as u64 - 2] {
+            file.index.blocks[0].offset = offset;
+            assert!(file.block(0).is_err(), "{offset}");
+        }
+        assert!(file.records().is_err());
+
+        // An array that claims more elements than there are bytes.
+        assert!(Record::decode(&[0x92, RECORD_INDEX, 0xDD, 0xFF, 0xFF, 0xFF, 0xFF]).is_err());
+
+        // Arrays inside arrays, deeper than the stack would take.
+        let mut deep = vec![0x91u8; 1 << 20];
+        deep.push(0xC0);
+        assert!(skip_value(&mut deep.as_slice(), 0).is_err());
+        let mut shallow: &[u8] = &[0x91, 0x91, 0xC0];
+        assert!(skip_value(&mut shallow, 0).is_ok());
+        assert!(shallow.is_empty());
+    }
+
+    #[test]
+    fn a_block_that_inflates_past_its_limit_is_refused() {
+        let zlib = deflate(&vec![0u8; MAX_BLOCK_INFLATED + 1]).unwrap();
+        assert!(inflate(&zlib, u32::MAX).is_err());
+        let zlib = deflate(&[1, 2, 3]).unwrap();
+        assert_eq!(inflate(&zlib, u32::MAX).unwrap(), vec![1, 2, 3]);
     }
 
     #[test]

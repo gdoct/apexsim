@@ -26,6 +26,13 @@ pub const PACK_FORMAT: u32 = 1;
 pub const MANIFEST_NAME: &str = "pack.json";
 /// A pack file's extension.
 pub const PACK_EXTENSION: &str = "apxpack";
+/// The most one file of a pack (or of a loose pack) unpacks to, bytes; a
+/// zip's own word for an entry's size is not trusted.
+pub const MAX_ENTRY_BYTES: u64 = 1 << 30;
+/// The most a whole `.apxpack` unpacks to, bytes: it is read into memory.
+pub const MAX_PACK_BYTES: u64 = 2 << 30;
+/// The most `pack.json` may be, bytes.
+pub const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 
 /// What a pack holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +87,34 @@ pub struct PackManifest {
 }
 
 impl PackManifest {
+    /// Why this manifest cannot be installed, before anything else of the
+    /// pack is looked at: `folder` names folders an install empties and
+    /// writes, and `folder` and `version` name the kept pack's file, so
+    /// `folder` is a plain name (`[A-Za-z0-9_-]+`), `version` one with dots
+    /// too (`2026.10.1`; not starting with a dot, no `..`), and a pack names
+    /// at least one file.
+    pub fn check(&self) -> Result<(), String> {
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+        if self.folder.is_empty() || self.folder.len() > 128 || !self.folder.chars().all(plain) {
+            return Err(format!(
+                "folder {:?} is not a plain folder name",
+                self.folder
+            ));
+        }
+        if self.version.is_empty()
+            || self.version.len() > 64
+            || self.version.starts_with('.')
+            || self.version.contains("..")
+            || !self.version.chars().all(|c| plain(c) || c == '.')
+        {
+            return Err(format!("version {:?} is not a plain version", self.version));
+        }
+        if self.files.is_empty() {
+            return Err("the pack names no files".into());
+        }
+        Ok(())
+    }
+
     /// The file name a pack of this manifest is written under.
     pub fn file_name(&self) -> String {
         format!("{}-{}.{}", self.folder, self.version, PACK_EXTENSION)
@@ -207,6 +242,20 @@ pub fn written_levels(kind: PackKind) -> FormatLevels {
     }
 }
 
+/// Read at most `limit` bytes from `from`: `None` when it holds more, so an
+/// entry that unpacks past what its zip says (or past a cap) is refused
+/// after `limit + 1` bytes, never read whole.
+#[cfg(feature = "archive")]
+pub(crate) fn read_limited(
+    from: impl std::io::Read,
+    limit: u64,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(limit.min(64 << 20) as usize);
+    from.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
+
 /// Whether a path inside a pack is one an install may write: relative,
 /// forward slashes, no `..`, no drive or root, under `server/` or `game/`.
 pub fn safe_entry(path: &str) -> bool {
@@ -247,6 +296,45 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_with_a_path_for_a_folder_or_version_or_no_files_is_refused() {
+        assert_eq!(manifest().check(), Ok(()));
+        let car = PackManifest {
+            folder: "murcetes-amd-gt3".into(),
+            version: "2026.10.12".into(),
+            ..manifest()
+        };
+        assert_eq!(car.check(), Ok(()));
+        for folder in ["", "../../victim", "/tmp/x", "C:\\x", "a/b", "a.b", ".."] {
+            let m = PackManifest {
+                folder: folder.into(),
+                ..manifest()
+            };
+            assert!(m.check().is_err(), "{folder}");
+        }
+        for version in [
+            "",
+            "..",
+            "1/../../x",
+            ".hidden",
+            "1..2",
+            "1\\2",
+            "1 2",
+            "1:2",
+        ] {
+            let m = PackManifest {
+                version: version.into(),
+                ..manifest()
+            };
+            assert!(m.check().is_err(), "{version}");
+        }
+        let empty = PackManifest {
+            files: BTreeMap::new(),
+            ..manifest()
+        };
+        assert_eq!(empty.check(), Err("the pack names no files".to_string()));
+    }
+
+    #[test]
     fn a_reader_refuses_a_level_outside_its_range_by_name() {
         let reads = Reads::current();
         assert_eq!(reads.refuses(&written_levels(PackKind::Track)), None);
@@ -277,6 +365,17 @@ mod tests {
             installed.find(PackKind::Track, "ID-1").unwrap().version,
             "2026.10.2"
         );
+    }
+
+    #[cfg(feature = "archive")]
+    #[test]
+    fn a_read_stops_one_byte_past_its_limit() {
+        assert_eq!(
+            read_limited(&[1u8, 2, 3][..], 3).unwrap(),
+            Some(vec![1, 2, 3])
+        );
+        assert_eq!(read_limited(&[1u8, 2, 3][..], 2).unwrap(), None);
+        assert_eq!(read_limited(std::io::repeat(0), 10).unwrap(), None);
     }
 
     #[test]

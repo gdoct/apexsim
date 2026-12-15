@@ -102,6 +102,11 @@ fn owned_dirs(root: &Path, manifest: &PackManifest) -> Vec<PathBuf> {
 /// `installed.json`. Returns what was recorded.
 pub fn install(root: &Path, pack_path: &Path) -> Result<InstalledPack, String> {
     let (manifest, files) = archive::read(pack_path).map_err(|e| e.to_string())?;
+    // `folder` and `version` name what is emptied and written below: plain
+    // names, and at least one file, before anything is touched.
+    manifest
+        .check()
+        .map_err(|why| format!("pack.json: {why}"))?;
     if manifest.pack_format != pack::PACK_FORMAT {
         return Err(format!(
             "pack format {} (this build reads {})",
@@ -124,6 +129,9 @@ pub fn install(root: &Path, pack_path: &Path) -> Result<InstalledPack, String> {
     let packs = root.join("Content").join("packs");
     std::fs::create_dir_all(&packs).map_err(|e| format!("{}: {e}", packs.display()))?;
     let kept = packs.join(manifest.file_name());
+    if kept.parent() != Some(packs.as_path()) {
+        return Err(format!("{}: not a file name", manifest.file_name()));
+    }
     if std::fs::canonicalize(pack_path).ok() != std::fs::canonicalize(&kept).ok() {
         std::fs::copy(pack_path, &kept).map_err(|e| format!("{}: {e}", kept.display()))?;
     }
@@ -247,6 +255,51 @@ mod tests {
             verify(&root).unwrap()[0].1,
             vec!["game/Tracks/Spa.uemesh changed".to_string()]
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The audit's pack: no files, and a folder that climbs out of the
+    /// install. Refused before anything is emptied or kept.
+    #[test]
+    fn a_pack_whose_folder_or_version_is_a_path_is_refused_before_anything_is_touched() {
+        let root = release();
+        let victim = root.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), b"x").unwrap();
+        for (folder, version) in [
+            // Under `Server/content/tracks/default/`: `<root>/victim`.
+            ("../../../../victim", "1"),
+            ("Spa", "../../../victim"),
+            ("Spa", "2026.10.1"),
+        ] {
+            let manifest = PackManifest {
+                pack_format: pack::PACK_FORMAT,
+                kind: PackKind::Track,
+                id: "victim".into(),
+                folder: folder.into(),
+                display_name: "victim".into(),
+                version: version.into(),
+                content_crc: 0,
+                formats: pack::written_levels(PackKind::Track),
+                requires: BTreeMap::new(),
+                built_from: BTreeMap::new(),
+                files: BTreeMap::new(),
+            };
+            let path = root.join("hostile.apxpack");
+            // `archive::write` refuses such a pack: make the zip by hand.
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            zip.start_file(
+                pack::MANIFEST_NAME,
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            std::io::Write::write_all(&mut zip, &serde_json::to_vec(&manifest).unwrap()).unwrap();
+            zip.finish().unwrap();
+            assert!(install(&root, &path).is_err(), "{folder} {version}");
+        }
+        assert!(victim.join("keep.txt").is_file());
+        assert!(!root.join("Content/packs").exists());
+        assert!(!installed_path(&root).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
