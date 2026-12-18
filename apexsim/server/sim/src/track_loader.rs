@@ -12,6 +12,24 @@ use tracing::{debug, info, warn};
 /// editor both: a key added to the file goes there.
 pub use apexsim_formats::track::{Checkpoint, SpawnPoint, TrackFile as TrackFileFormat, TrackNode};
 
+use apexsim_formats::MAX_COORD_M;
+
+/// The largest track file the loader reads, bytes. The largest real one
+/// (the 24-hour Nordschleife) is under 1 MB.
+pub const MAX_TRACK_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// The most nodes (and raceline points) a track file may have; the largest
+/// real one has about 5 200.
+pub const MAX_TRACK_NODES: usize = 100_000;
+/// The most checkpoints, sectors or spawn points a track file may have.
+/// Each is resolved against the whole centerline at load.
+pub const MAX_TRACK_MARKERS: usize = 1_024;
+/// The most points the interpolated centerline may have; the largest real
+/// track makes about 30 000.
+pub const MAX_CENTERLINE_POINTS: usize = 1_000_000;
+/// The longest lap a track may have, metres (the longest real one is about
+/// 25 km). Per-lap tables (`crate::race_control`) are sized from it.
+pub const MAX_TRACK_LENGTH_M: f32 = 1_000_000.0;
+
 /// How the sim finds the surface under a wheel (`apexsim-content/docs/road-mesh.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -92,11 +110,23 @@ impl TrackLoader {
     /// [`Self::load_sidecars`] completes it (`crate::track_content`).
     pub fn load_catalog_entry<P: AsRef<Path>>(path: P) -> Result<TrackConfig, TrackLoadError> {
         let path_ref = path.as_ref();
+        let size = fs::metadata(path_ref)?.len();
+        if size > MAX_TRACK_FILE_BYTES {
+            return Err(TrackLoadError::InvalidData(format!(
+                "track file is {size} bytes, more than {MAX_TRACK_FILE_BYTES}"
+            )));
+        }
         let content = fs::read_to_string(path_ref)?;
         Self::load_from_string(&content)
     }
 
     pub fn load_from_string(content: &str) -> Result<TrackConfig, TrackLoadError> {
+        if content.len() as u64 > MAX_TRACK_FILE_BYTES {
+            return Err(TrackLoadError::InvalidData(format!(
+                "track file is {} bytes, more than {MAX_TRACK_FILE_BYTES}",
+                content.len()
+            )));
+        }
         let track_file: TrackFileFormat = if content.trim_start().starts_with('{') {
             serde_json::from_str(content)
                 .map_err(|e| TrackLoadError::ParseError(format!("JSON parse error: {}", e)))?
@@ -160,6 +190,61 @@ impl TrackLoader {
             ));
         }
 
+        // Bounds far past any real track, so a hostile file is refused
+        // before it is expanded and scanned.
+        if track.nodes.len() > MAX_TRACK_NODES || track.raceline.len() > MAX_TRACK_NODES {
+            return Err(TrackLoadError::InvalidData(format!(
+                "{} nodes and {} raceline points, more than {MAX_TRACK_NODES}",
+                track.nodes.len(),
+                track.raceline.len()
+            )));
+        }
+        if track.checkpoints.len() > MAX_TRACK_MARKERS
+            || track.sectors.len() > MAX_TRACK_MARKERS
+            || track.spawn_points.len() > MAX_TRACK_MARKERS
+        {
+            return Err(TrackLoadError::InvalidData(format!(
+                "{} checkpoints, {} sectors and {} spawn points, more than {MAX_TRACK_MARKERS} of one",
+                track.checkpoints.len(),
+                track.sectors.len(),
+                track.spawn_points.len()
+            )));
+        }
+        // Every position finite and within the world (this also refuses
+        // NaN), every width given too.
+        let in_world = |v: f32| v.abs() <= MAX_COORD_M;
+        let node_in_world = |n: &TrackNode| {
+            in_world(n.x)
+                && in_world(n.y)
+                && in_world(n.z)
+                && [n.width, n.width_left, n.width_right]
+                    .into_iter()
+                    .all(|w| w.is_none_or(in_world))
+        };
+        if let Some(i) = track.nodes.iter().position(|n| !node_in_world(n)) {
+            return Err(TrackLoadError::InvalidData(format!(
+                "node {i} is not within {MAX_COORD_M} m of the origin"
+            )));
+        }
+        if let Some(i) = track
+            .raceline
+            .iter()
+            .position(|p| !(in_world(p.x) && in_world(p.y) && in_world(p.z)))
+        {
+            return Err(TrackLoadError::InvalidData(format!(
+                "raceline point {i} is not within {MAX_COORD_M} m of the origin"
+            )));
+        }
+        if let Some(i) = track
+            .spawn_points
+            .iter()
+            .position(|p| !(in_world(p.offset_x) && in_world(p.offset_y)))
+        {
+            return Err(TrackLoadError::InvalidData(format!(
+                "spawn point {i} is offset more than {MAX_COORD_M} m"
+            )));
+        }
+
         if track.default_width <= 0.0 && track.nodes.iter().all(|n| n.width.is_none()) {
             return Err(TrackLoadError::InvalidData(
                 "Track must have a default_width or per-node width values".to_string(),
@@ -194,6 +279,14 @@ impl TrackLoader {
             track_file.closed_loop,
             default_width,
         )?;
+        let lap_m = centerline_points
+            .last()
+            .map_or(0.0, |p| p.distance_from_start_m);
+        if !lap_m.is_finite() || lap_m > MAX_TRACK_LENGTH_M {
+            return Err(TrackLoadError::InvalidData(format!(
+                "the centerline is {lap_m} m long, more than {MAX_TRACK_LENGTH_M}"
+            )));
+        }
 
         let metadata = track_file.metadata.clone().unwrap_or_default();
         let road_profile = track_file.has_road_profile();
@@ -658,6 +751,11 @@ impl SplineInterpolator {
             let chord_len = ((p2.x - p1.x).powi(2) + (p2.y - p1.y).powi(2)).sqrt();
             let points_per_segment = ((chord_len / TARGET_POINT_SPACING_M).ceil() as usize)
                 .clamp(MIN_POINTS_PER_SEGMENT, MAX_POINTS_PER_SEGMENT);
+            if track_points.len() + points_per_segment > MAX_CENTERLINE_POINTS {
+                return Err(TrackLoadError::InvalidData(format!(
+                    "the centerline would have more than {MAX_CENTERLINE_POINTS} points"
+                )));
+            }
 
             // The road's *shape* is interpolated across the segment rather
             // than held at its start node, so the track limits follow the
@@ -995,6 +1093,31 @@ nodes:
             spread > 0.3,
             "expected the grid to follow the climb, spread {spread}"
         );
+    }
+
+    #[test]
+    fn tracks_past_the_size_bounds_are_refused() {
+        let track = |nodes: &str| {
+            format!("{{\"name\": \"Far\", \"default_width\": 10.0, \"nodes\": [{nodes}]}}")
+        };
+        // A node at 1e12 m.
+        let far = track(r#"{"x": 0.0, "y": 0.0}, {"x": 1.0e12, "y": 0.0}"#);
+        assert!(matches!(
+            TrackLoader::load_from_string(&far),
+            Err(TrackLoadError::InvalidData(_))
+        ));
+        // A width of 1e12 m.
+        let wide = track(r#"{"x": 0.0, "y": 0.0, "width": 1.0e12}, {"x": 100.0, "y": 0.0}"#);
+        assert!(TrackLoader::load_from_string(&wide).is_err());
+        // More nodes than any track could have.
+        let many = vec![r#"{"x": 0.0, "y": 0.0}"#; MAX_TRACK_NODES + 1].join(", ");
+        assert!(matches!(
+            TrackLoader::load_from_string(&track(&many)),
+            Err(TrackLoadError::InvalidData(_))
+        ));
+        // Within the bounds: loads.
+        let near = track(r#"{"x": 0.0, "y": 0.0}, {"x": 90000.0, "y": 0.0}"#);
+        assert!(TrackLoader::load_from_string(&near).is_ok());
     }
 
     #[test]

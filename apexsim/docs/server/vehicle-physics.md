@@ -72,7 +72,9 @@ still while serviced) and the gearbox, limiter and DRS flap:
   all of its torque, so a car on the limiter cannot drive itself faster than the gear allows
   (`running_on_the_limiter_does_not_over_rev_the_engine`).
 - **Gearbox**: a driver's shift engages at the end of the tick (`gear_engages`: no change
-  of direction while rolling the other way). `[transmission] downshift_protection = true`
+  of direction while rolling the other way). A request past the car's top gear asks for
+  top gear (`gear_within_box`; the wire lets gears -1 to 10 through whatever the car has,
+  `a_gear_past_the_top_gear_selects_top_gear_not_reverse`). `[transmission] downshift_protection = true`
   (`protected_gear`) refuses a downshift that would spin the engine past `max_engine_rpm`
   at the road speed: a request for two gears down stops at the lowest that fits, one with
   none that fits is ignored. The F1, hypercar, LMP2 and GT3 cars have it, as the real cars'

@@ -97,7 +97,12 @@ pub struct AdminContext {
     /// (`ServerHandle::restart`).
     pub restart: Arc<tokio::sync::Notify>,
     sessions: Mutex<HashMap<String, Instant>>,
+    /// Wrong tokens by address, from the login and from `Authorization:
+    /// Bearer` alike.
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    /// Host names a request's `Host` may name besides loopback names and
+    /// literal addresses (`host_allowed`), lowercase.
+    host_names: Vec<String>,
     pub http_addr: Mutex<Option<SocketAddr>>,
     pub https_addr: Mutex<Option<SocketAddr>>,
 }
@@ -139,7 +144,7 @@ pub async fn start(inputs: AdminInputs) -> Result<Option<AdminHandle>, Box<dyn s
 
     let bans = inputs.transport.read().await.bans();
     if !settings.bans_file.trim().is_empty() {
-        bans.open(&settings.bans_file);
+        bans.open(&settings.bans_file)?;
     }
 
     let generated = settings.token.trim().is_empty();
@@ -191,6 +196,7 @@ pub async fn start(inputs: AdminInputs) -> Result<Option<AdminHandle>, Box<dyn s
         started: Instant::now(),
         sessions: Mutex::new(HashMap::new()),
         failures: Mutex::new(HashMap::new()),
+        host_names: host_names(&settings),
         http_addr: Mutex::new(None),
         https_addr: Mutex::new(None),
     });
@@ -233,13 +239,105 @@ pub async fn start(inputs: AdminInputs) -> Result<Option<AdminHandle>, Box<dyn s
         warn!("Admin dashboard enabled but both admin.http_bind and admin.https_bind are empty");
     }
     if generated {
-        info!(
+        // On the console only: the log ring is what the dashboard's Logs
+        // view and its download serve, and log files outlive the run.
+        eprintln!(
             "Admin access token (none configured, generated for this run): {}",
             token
         );
+        info!("Admin access token generated for this run: printed on the console");
     }
     Ok(Some(handle))
 }
+
+/// The names a request's `Host` may carry besides loopback names and
+/// literal addresses: `[admin] host_names` and this machine's own name.
+fn host_names(settings: &AdminSettings) -> Vec<String> {
+    let mut names: Vec<String> = settings
+        .host_names
+        .iter()
+        .map(|n| n.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+    for var in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(host) = std::env::var(var) {
+            let host = host.trim().to_ascii_lowercase();
+            if !host.is_empty() && !names.contains(&host) {
+                names.push(host);
+            }
+        }
+    }
+    names
+}
+
+/// Whether a `Host` header names this dashboard: a literal address (the
+/// bind address among them), `localhost` or a name under it, or one of
+/// `names`. A page on another name that resolves here (DNS rebinding) is
+/// refused before it reaches the API.
+fn host_allowed(host: &str, names: &[String]) -> bool {
+    let host = host.trim();
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    // Without the port: `[v6]:port`, `name:port`, `v4:port`.
+    let name = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((v6, _)) => v6,
+            None => return false,
+        },
+        None => host.rsplit_once(':').map_or(host, |(h, _)| h),
+    };
+    if name.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name == "localhost" || name.ends_with(".localhost") || names.contains(&name)
+}
+
+/// Write `bytes` to a file beside `path` and rename it over `path`, so a
+/// crash never leaves half a file. `private`: readable and writable by the
+/// owner only (mode 600 on Unix; elsewhere the folder's permissions apply).
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    let tmp = path.with_file_name(name);
+    let mut result = write_new(&tmp, bytes, private);
+    if result.is_ok() {
+        result = std::fs::rename(&tmp, path);
+    }
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_new(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    if private {
+        owner_only(&mut options);
+    }
+    let mut file = options.open(path)?;
+    if private {
+        // A file that was already there keeps its mode through `open`.
+        restrict_to_owner(path);
+    }
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+#[cfg(unix)]
+fn owner_only(options: &mut std::fs::OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600);
+}
+
+#[cfg(not(unix))]
+fn owner_only(_options: &mut std::fs::OpenOptions) {}
 
 fn generate_secret() -> String {
     format!(
@@ -335,8 +433,12 @@ fn self_signed(settings: &AdminSettings) -> Result<(String, String), Box<dyn std
     let certified = rcgen::generate_simple_self_signed(names)?;
     std::fs::create_dir_all(&dir)?;
     std::fs::write(&cert_path, certified.cert.pem())?;
-    std::fs::write(&key_path, certified.signing_key.serialize_pem())?;
-    restrict_to_owner(&key_path);
+    // The key is the owner's alone from the moment it exists.
+    write_atomic(
+        &key_path,
+        certified.signing_key.serialize_pem().as_bytes(),
+        true,
+    )?;
     info!(
         "Generated a self-signed certificate for the admin dashboard: {}",
         cert_path.display()
@@ -438,6 +540,20 @@ async fn route(req: Request<Incoming>, peer: SocketAddr, secure: bool, ctx: &Adm
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
+    // A name this dashboard does not answer to: a page that rebound its own
+    // name to this address. (No `Host` at all is no browser's request.)
+    if let Some(host) = req.headers().get(header::HOST) {
+        let known = host
+            .to_str()
+            .is_ok_and(|h| host_allowed(h, &ctx.host_names));
+        if !known {
+            return api::error(
+                StatusCode::MISDIRECTED_REQUEST,
+                "unknown host name: add it to [admin] host_names",
+            );
+        }
+    }
+
     // Plain HTTP can be told to send everyone to HTTPS.
     if !secure && ctx.settings.redirect_http_to_https {
         if let Some(https) = *ctx.https_addr.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -484,8 +600,25 @@ async fn route(req: Request<Incoming>, peer: SocketAddr, secure: bool, ctx: &Adm
         _ => {}
     }
 
-    if !authorised(&req, ctx) {
-        return api::error(StatusCode::UNAUTHORIZED, "login required");
+    match bearer(&req) {
+        // A script's token counts against the same lockout as the login.
+        Some(supplied) => {
+            let ip = peer.ip();
+            if locked_out(ctx, ip) {
+                return too_many_failures();
+            }
+            if !secrets_equal(supplied, &ctx.token) {
+                note_failure(ctx, ip);
+                warn!("Admin API request from {} refused (wrong token)", ip);
+                return api::error(StatusCode::UNAUTHORIZED, "wrong access token");
+            }
+            clear_failures(ctx, ip);
+        }
+        None => {
+            if !signed_in(&req, ctx) {
+                return api::error(StatusCode::UNAUTHORIZED, "login required");
+            }
+        }
     }
 
     let query = req.uri().query().unwrap_or("").to_string();
@@ -529,14 +662,15 @@ fn same_origin(req: &Request<Incoming>) -> bool {
 // Login
 // ---------------------------------------------------------------------------
 
-/// Compare without stopping at the first difference.
-fn secrets_equal(a: &str, b: &str) -> bool {
+/// Compare without stopping at the first difference. The lengths are
+/// compared whole: two secrets whose lengths differ never match.
+pub(crate) fn secrets_equal(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut diff = (a.len() ^ b.len()) as u8;
+    let mut diff = 0u8;
     for i in 0..a.len().max(b.len()) {
         diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
     }
-    diff == 0
+    diff == 0 && a.len() == b.len()
 }
 
 fn cookie_value<'a>(req: &'a Request<Incoming>, name: &str) -> Option<&'a str> {
@@ -552,15 +686,47 @@ fn cookie_value<'a>(req: &'a Request<Incoming>, name: &str) -> Option<&'a str> {
 
 const COOKIE: &str = "apex_admin";
 
-fn authorised(req: &Request<Incoming>, ctx: &AdminContext) -> bool {
-    if let Some(auth) = req
-        .headers()
+/// The token a script sent as `Authorization: Bearer`, if it sent one.
+fn bearer(req: &Request<Incoming>) -> Option<&str> {
+    req.headers()
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
-    {
-        return secrets_equal(auth.trim(), &ctx.token);
-    }
+        .map(str::trim)
+}
+
+/// Whether this address has had too many wrong tokens of late.
+fn locked_out(ctx: &AdminContext, ip: IpAddr) -> bool {
+    let mut failures = ctx.failures.lock().unwrap_or_else(|e| e.into_inner());
+    failures.retain(|_, (_, at)| at.elapsed() < LOGIN_LOCKOUT);
+    failures
+        .get(&ip)
+        .is_some_and(|(n, _)| *n >= MAX_LOGIN_FAILURES)
+}
+
+fn note_failure(ctx: &AdminContext, ip: IpAddr) {
+    let mut failures = ctx.failures.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = failures.entry(ip).or_insert((0, Instant::now()));
+    entry.0 += 1;
+    entry.1 = Instant::now();
+}
+
+fn clear_failures(ctx: &AdminContext, ip: IpAddr) {
+    ctx.failures
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&ip);
+}
+
+fn too_many_failures() -> Resp {
+    api::error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many wrong tokens: wait a minute and try again",
+    )
+}
+
+/// Whether the request carries a live login's cookie.
+fn signed_in(req: &Request<Incoming>, ctx: &AdminContext) -> bool {
     let Some(id) = cookie_value(req, COOKIE) else {
         return false;
     };
@@ -571,18 +737,8 @@ fn authorised(req: &Request<Incoming>, ctx: &AdminContext) -> bool {
 
 async fn login(req: Request<Incoming>, peer: SocketAddr, secure: bool, ctx: &AdminContext) -> Resp {
     let ip = peer.ip();
-    {
-        let mut failures = ctx.failures.lock().unwrap_or_else(|e| e.into_inner());
-        failures.retain(|_, (_, at)| at.elapsed() < LOGIN_LOCKOUT);
-        if failures
-            .get(&ip)
-            .is_some_and(|(n, _)| *n >= MAX_LOGIN_FAILURES)
-        {
-            return api::error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many wrong tokens: wait a minute and try again",
-            );
-        }
+    if locked_out(ctx, ip) {
+        return too_many_failures();
     }
     let body = match Limited::new(req.into_body(), 4096).collect().await {
         Ok(b) => b.to_bytes(),
@@ -594,18 +750,12 @@ async fn login(req: Request<Incoming>, peer: SocketAddr, secure: bool, ctx: &Adm
         .unwrap_or_default();
 
     if supplied.is_empty() || !secrets_equal(&supplied, &ctx.token) {
-        let mut failures = ctx.failures.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = failures.entry(ip).or_insert((0, Instant::now()));
-        entry.0 += 1;
-        entry.1 = Instant::now();
+        note_failure(ctx, ip);
         warn!("Admin login from {} refused (wrong token)", ip);
         return api::error(StatusCode::UNAUTHORIZED, "wrong access token");
     }
 
-    ctx.failures
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&ip);
+    clear_failures(ctx, ip);
     let id = generate_secret();
     ctx.sessions
         .lock()
@@ -719,6 +869,51 @@ mod tests {
         assert!(!secrets_equal("abc", "abcd"));
         assert!(!secrets_equal("", "a"));
         assert!(secrets_equal("", ""));
+        // Lengths 256 apart: the length check is not folded into a byte.
+        let long = format!("abc{}", "\0".repeat(256));
+        assert!(!secrets_equal("abc", &long));
+    }
+
+    #[test]
+    fn only_known_host_names_reach_the_dashboard() {
+        let names = vec!["dash.example.org".to_string()];
+        for host in [
+            "localhost",
+            "localhost:4941",
+            "LOCALHOST.",
+            "app.localhost:4942",
+            "127.0.0.1:4941",
+            "192.168.1.20",
+            "[::1]:4942",
+            "::1",
+            "dash.example.org:4942",
+            "Dash.Example.Org",
+        ] {
+            assert!(host_allowed(host, &names), "{host}");
+        }
+        for host in [
+            "evil.example",
+            "evil.example:4941",
+            "localhost.evil.example",
+            "[::1",
+            "",
+        ] {
+            assert!(!host_allowed(host, &names), "{host}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("server.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "old").unwrap();
+        write_atomic(&path, b"new", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

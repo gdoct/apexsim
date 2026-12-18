@@ -42,6 +42,7 @@ VOLUME ["/data"]
 EXPOSE 4938/tcp 4939/udp 4940/tcp 4941/tcp 4942/tcp
 HEALTHCHECK --interval=30s --timeout=3s --start-period=60s \
   CMD curl -fs http://127.0.0.1:4940/health || exit 1
-# The config lives in /data/server.toml (seeded from /etc/apexsim on first start).
+# The config lives in /data/server.toml, copied from /etc/apexsim/server.toml at
+# first start and again whenever that template changes (docker-entrypoint.sh).
 ENTRYPOINT ["docker-entrypoint.sh"]
 CMD []

@@ -354,6 +354,33 @@ async fn held_seat(
     (conn_info.in_session != Some(seat)).then_some(seat)
 }
 
+/// Driving in a session, created or joined, leaves whatever else the
+/// player is in: a seat in another session (held since a lost connection,
+/// or driven on this connection) and a session they watch, which goes if
+/// nobody is left in it. A player is in one session at a time, so one
+/// player cannot keep several open. `joining` is the session they are
+/// joining, never ended here. True when the connection was in a session:
+/// the caller clears that record outside the state lock.
+async fn leave_other_places(
+    state: &mut crate::server::ServerState,
+    conn_info: &ConnectionInfo,
+    joining: Option<SessionId>,
+) -> bool {
+    if let Some(seat) = state.lobby.get_player_session(conn_info.player_id).await {
+        if Some(seat) != joining {
+            lifecycle::give_up_seat(state, conn_info.player_id, seat).await;
+        }
+    }
+    if let Some(empty) = state.lobby.leave_spectating(conn_info.player_id).await {
+        if Some(empty) != joining {
+            debug!("Session {} has nobody left watching it, removing it", empty);
+            state.sessions.remove(&empty);
+            state.lobby.unregister_session(empty).await;
+        }
+    }
+    conn_info.in_session.is_some()
+}
+
 /// The menu's rejoin banner turned down: the held seat is given up.
 async fn handle_give_up_seat(ctx: &GameLoopCtx, connection_id: ConnectionId) {
     let Some(conn_info) = ctx.connection(connection_id).await else {
@@ -377,6 +404,14 @@ async fn handle_select_car(
             conn_info.player_id, car_config_id, livery
         );
         let state_read = ctx.state.read().await;
+        // A car the server does not have is refused: a session would seat
+        // the player in a car nothing can simulate.
+        if !state_read.car_configs.contains_key(&car_config_id) {
+            drop(state_read);
+            ctx.send_error(connection_id, 404, "Car configuration not found")
+                .await;
+            return;
+        }
         if state_read.disabled_content.contains(&car_config_id) {
             drop(state_read);
             ctx.send_error(
@@ -429,6 +464,10 @@ async fn handle_create_session(
     ballast: Vec<crate::data::DriverBallast>,
 ) {
     let conditions = conditions.clamp();
+    // A player's session is the size of a grid: past it a field is only
+    // work for the tick (`crate::server::MAX_SESSION_CARS`).
+    let max_players = max_players.min(crate::server::MAX_SESSION_CARS);
+    let ai_count = ai_count.min(crate::server::MAX_SESSION_CARS);
     let Some(conn_info) = ctx.connection(connection_id).await else {
         return;
     };
@@ -444,11 +483,6 @@ async fn handle_create_session(
         return;
     }
     let mut state_write = ctx.state.write().await;
-
-    // Driving in a new session gives up a seat held in another.
-    if let Some(seat) = held_seat(&state_write, &conn_info).await {
-        lifecycle::give_up_seat(&mut state_write, conn_info.player_id, seat).await;
-    }
 
     let car_id = state_write.lobby.get_player_car(conn_info.player_id).await;
     // The dashboard's switched-off content is refused.
@@ -476,6 +510,14 @@ async fn handle_create_session(
         .await;
         return;
     };
+
+    // Driving in a new session gives up anything the player was in: one
+    // player, one session, so nobody fills the server's sessions alone.
+    if leave_other_places(&mut state_write, &conn_info, None).await {
+        drop(state_write);
+        ctx.set_player_session(connection_id, None).await;
+        state_write = ctx.state.write().await;
+    }
 
     // Create session
     let Some(session_id) = state_write.create_session(
@@ -749,13 +791,22 @@ pub(crate) async fn handle_join_session(
     };
     let mut state_write = ctx.state.write().await;
 
-    // A seat held here is taken back; one held elsewhere is given up.
-    if let Some(seat) = held_seat(&state_write, &conn_info).await {
-        if seat == session_id {
+    // A seat held here is taken back; a seat driven here already is not
+    // taken twice (a second car, and a count that only grew).
+    if state_write
+        .lobby
+        .get_player_session(conn_info.player_id)
+        .await
+        == Some(session_id)
+    {
+        if conn_info.in_session != Some(session_id) {
             rejoin_session(ctx, state_write, &conn_info, connection_id, session_id).await;
             return;
         }
-        lifecycle::give_up_seat(&mut state_write, conn_info.player_id, seat).await;
+        drop(state_write);
+        ctx.send_error(connection_id, 409, "Already driving in that session")
+            .await;
+        return;
     }
 
     // Get player's selected car
@@ -776,6 +827,24 @@ pub(crate) async fn handle_join_session(
         drop(state_write);
         ctx.send_error(connection_id, 409, reason).await;
         return;
+    }
+    if !state_write.sessions.contains_key(&session_id) {
+        drop(state_write);
+        ctx.send_error(
+            connection_id,
+            400,
+            "Unable to join session (full, finished or not joinable)",
+        )
+        .await;
+        return;
+    }
+
+    // Driving here gives up anything else the player was in (a seat held
+    // or driven elsewhere, a session watched): one player, one session.
+    if leave_other_places(&mut state_write, &conn_info, Some(session_id)).await {
+        drop(state_write);
+        ctx.set_player_session(connection_id, None).await;
+        state_write = ctx.state.write().await;
     }
 
     // An event's entrant drives their entry's car and livery; a driver it
@@ -2205,9 +2274,21 @@ async fn handle_upload_livery(
             .await;
         return;
     }
+    // The car the player drives here: the livery must be for it before the
+    // store keeps it (`LiveryStore::receive`).
+    let car = state_write
+        .sessions
+        .get(&session_id)
+        .and_then(|s| s.session.participants.get(&conn_info.player_id))
+        .map(|p| p.car_config_id);
+    let uploader = crate::livery_store::Uploader {
+        connection: connection_id,
+        player: conn_info.player_id,
+        car,
+    };
     let received = state_write
         .liveries
-        .receive(connection_id, hash, chunk, chunks, bytes);
+        .receive(uploader, hash, chunk, chunks, bytes);
     let (hash, package) = match received {
         Ok(crate::livery_store::Received::Partial) => return,
         Ok(crate::livery_store::Received::Done { hash, package }) => (hash, package),
@@ -2225,21 +2306,6 @@ async fn handle_upload_livery(
     let Some(game_session) = state_write.sessions.get_mut(&session_id) else {
         return;
     };
-    let car = game_session
-        .session
-        .participants
-        .get(&conn_info.player_id)
-        .map(|p| p.car_config_id);
-    if car.is_none() || uuid::Uuid::parse_str(&package.car).ok() != car {
-        drop(state_write);
-        ctx.send_error(
-            connection_id,
-            409,
-            "The livery is for another car than the one you drive",
-        )
-        .await;
-        return;
-    }
     debug!(
         "{} wears their own livery {} ({})",
         conn_info.player_name, package.name, hash

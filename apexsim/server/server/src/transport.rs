@@ -10,7 +10,7 @@ use rustls::ServerConfig as TlsConfig;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,7 +26,44 @@ use uuid::Uuid;
 // Channel capacity constants
 const TCP_INBOUND_CHANNEL_SIZE: usize = 1000;
 const UDP_OUTBOUND_CHANNEL_SIZE: usize = 2000;
-const PER_CLIENT_TCP_CHANNEL_SIZE: usize = 100;
+const PER_CLIENT_TCP_CHANNEL_SIZE: usize = 256;
+/// Slots of a connection's queue a droppable frame leaves free: telemetry
+/// never fills the queue, so a burst of critical frames (a session join's
+/// racing line, roster and timing) always finds room behind it. A critical
+/// frame that still finds the queue full means the peer is not reading, and
+/// the connection is closed (`queue_frame`).
+const DROPPABLE_HEADROOM: usize = 128;
+
+/// A frame's largest body once logged in (a livery chunk is 256 KiB).
+const MAX_FRAME_BYTES: usize = 1_000_000;
+/// A frame's largest body before `Authenticate` has been accepted: ample
+/// for a real `Authenticate` (token, name, resume token, driver key).
+const MAX_PRE_AUTH_FRAME_BYTES: usize = 16 * 1024;
+/// A new connection has this long, from its accept, to finish the TLS
+/// handshake and send an `Authenticate` that is accepted.
+const AUTH_DEADLINE: Duration = Duration::from_secs(10);
+/// TCP connections open at once, logged in or not.
+const MAX_TCP_CONNECTIONS: usize = 1024;
+/// TCP connections open at once from one IP address. Generous for players
+/// behind one NAT; small next to the descriptors a server has.
+const MAX_TCP_CONNECTIONS_PER_ADDRESS: usize = 32;
+/// Pause after a failed `accept` (out of descriptors, most often), so the
+/// acceptor does not spin while the ones in use close.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+/// How long a closing connection's writer may take to put its last queued
+/// frames (an `AuthFailure`, a kick's notice) on the wire before it is
+/// stopped: a peer that does not read must not hold the socket open.
+const WRITER_GRACE: Duration = Duration::from_secs(2);
+/// Failed `Authenticate`s (a wrong token) from one IP address before that
+/// address is refused for `LOGIN_LOCKOUT`.
+const MAX_FAILED_LOGINS: u32 = 5;
+/// How long an address that failed `MAX_FAILED_LOGINS` times is refused; a
+/// failure this long after the last one starts the count again.
+const LOGIN_LOCKOUT: Duration = Duration::from_secs(60);
+/// The longest player name kept, in characters (`sanitize_player_name`).
+pub(crate) const MAX_PLAYER_NAME_CHARS: usize = 32;
+/// The name a player gets whose own is empty once cleaned.
+pub(crate) const FALLBACK_PLAYER_NAME: &str = "Driver";
 
 // Per-connection rate limits (see SPEC §6). PlayerInput is high-frequency;
 // everything else is lobby/control traffic and should be rare.
@@ -39,8 +76,205 @@ const CONTROL_RATE_BURST: f32 = 20.0;
 /// never starves a session's control messages or the other way round.
 const LIVERY_RATE_PER_SEC: f32 = 4.0;
 const LIVERY_RATE_BURST: f32 = 8.0;
+/// Handshakes over UDP from one address that no key vouches for yet: their
+/// payload is decoded before the seal is checked (the token in it names the
+/// key), so they get a small bucket of their own.
+const UDP_HANDSHAKE_RATE_PER_SEC: f32 = 10.0;
+const UDP_HANDSHAKE_RATE_BURST: f32 = 20.0;
 /// Disconnect a connection after this many rate-limit/protocol violations.
 const MAX_VIOLATIONS: u32 = 200;
+/// What a protocol violation (a message before login, a second
+/// `Authenticate`, a frame that does not decode) adds to the count.
+const PROTOCOL_VIOLATION: u32 = 10;
+
+/// A player name as the server keeps it: control and invisible formatting
+/// characters dropped (no forged log lines, no reversed text), trimmed, and
+/// cut to `MAX_PLAYER_NAME_CHARS` characters; `FALLBACK_PLAYER_NAME` when
+/// nothing is left.
+pub(crate) fn sanitize_player_name(name: &str) -> String {
+    let is_invisible = |c: char| {
+        c.is_control()
+            || matches!(c,
+                '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}')
+    };
+    let cleaned: String = name.chars().filter(|c| !is_invisible(*c)).collect();
+    let capped: String = cleaned.trim().chars().take(MAX_PLAYER_NAME_CHARS).collect();
+    let capped = capped.trim_end();
+    if capped.is_empty() {
+        FALLBACK_PLAYER_NAME.to_string()
+    } else {
+        capped.to_string()
+    }
+}
+
+/// Why a frame could not be read.
+enum FrameError {
+    /// The length prefix is above the limit in force; the body is not read.
+    TooLarge(usize),
+    Io(std::io::Error),
+}
+
+/// Reads one length-prefixed frame, refusing a body above `max_len` before
+/// anything is allocated for it.
+async fn read_frame<R>(reader: &mut R, max_len: usize) -> Result<Vec<u8>, FrameError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut len_buf = [0u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(FrameError::Io)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > max_len {
+        return Err(FrameError::TooLarge(len));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await.map_err(FrameError::Io)?;
+    Ok(buf)
+}
+
+/// What became of a frame offered to a connection's queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Queued {
+    Sent,
+    /// A droppable frame left out: the queue is past its headroom.
+    Dropped,
+    /// A critical frame found the queue full: the peer is not reading and
+    /// the connection is to be closed.
+    Full,
+    /// The connection's writer is gone.
+    Closed,
+}
+
+/// Puts a frame on a connection's queue without waiting: the game loop
+/// never awaits a peer. A droppable frame only goes in while
+/// `DROPPABLE_HEADROOM` slots are free.
+fn queue_frame(
+    tx: &mpsc::Sender<OutboundFrame>,
+    frame: OutboundFrame,
+    priority: MessagePriority,
+) -> Queued {
+    if priority == MessagePriority::Droppable && tx.capacity() < DROPPABLE_HEADROOM {
+        return if tx.is_closed() {
+            Queued::Closed
+        } else {
+            Queued::Dropped
+        };
+    }
+    match tx.try_send(frame) {
+        Ok(()) => Queued::Sent,
+        Err(mpsc::error::TrySendError::Full(_)) => match priority {
+            MessagePriority::Critical => Queued::Full,
+            MessagePriority::Droppable => Queued::Dropped,
+        },
+        Err(mpsc::error::TrySendError::Closed(_)) => Queued::Closed,
+    }
+}
+
+/// Open TCP connections, in all and per IP address, against
+/// `MAX_TCP_CONNECTIONS` and `MAX_TCP_CONNECTIONS_PER_ADDRESS`.
+#[derive(Default)]
+struct ConnectionSlots {
+    counts: std::sync::Mutex<SlotCounts>,
+}
+
+#[derive(Default)]
+struct SlotCounts {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+impl ConnectionSlots {
+    /// A slot for a new connection from `ip`, held until it is dropped;
+    /// `None` when either limit is reached.
+    fn claim(
+        self: &Arc<Self>,
+        ip: IpAddr,
+        max_total: usize,
+        max_per_ip: usize,
+    ) -> Option<ConnectionSlot> {
+        let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let counts = &mut *guard;
+        let of_ip = counts.per_ip.get(&ip).copied().unwrap_or(0);
+        if counts.total >= max_total || of_ip >= max_per_ip {
+            return None;
+        }
+        counts.total += 1;
+        counts.per_ip.insert(ip, of_ip + 1);
+        Some(ConnectionSlot {
+            slots: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+/// One open connection's place in `ConnectionSlots`, given back on drop.
+struct ConnectionSlot {
+    slots: Arc<ConnectionSlots>,
+    ip: IpAddr,
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        let mut guard = self.slots.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let counts = &mut *guard;
+        counts.total = counts.total.saturating_sub(1);
+        let left = match counts.per_ip.get_mut(&self.ip) {
+            Some(n) => {
+                *n = n.saturating_sub(1);
+                *n
+            }
+            None => 0,
+        };
+        if left == 0 {
+            counts.per_ip.remove(&self.ip);
+        }
+    }
+}
+
+/// Failed logins per IP address: `MAX_FAILED_LOGINS` within
+/// `LOGIN_LOCKOUT` of each other lock the address out for `LOGIN_LOCKOUT`.
+#[derive(Default)]
+struct LoginFailures {
+    /// Failures in the current run and the time of the last one.
+    by_ip: std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>,
+}
+
+impl LoginFailures {
+    fn locked(&self, ip: IpAddr, now: Instant) -> bool {
+        self.by_ip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ip)
+            .is_some_and(|(count, last)| {
+                *count >= MAX_FAILED_LOGINS && now.duration_since(*last) < LOGIN_LOCKOUT
+            })
+    }
+
+    fn record_failure(&self, ip: IpAddr, now: Instant) {
+        let mut by_ip = self.by_ip.lock().unwrap_or_else(|e| e.into_inner());
+        if by_ip.len() >= 4096 {
+            by_ip.retain(|_, (_, last)| now.duration_since(*last) < LOGIN_LOCKOUT);
+        }
+        let entry = by_ip.entry(ip).or_insert((0, now));
+        if now.duration_since(entry.1) >= LOGIN_LOCKOUT {
+            entry.0 = 0;
+        }
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now;
+    }
+
+    fn clear(&self, ip: IpAddr) {
+        self.by_ip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ip);
+    }
+}
 
 /// Minimal token bucket: refills continuously, allows short bursts.
 struct TokenBucket {
@@ -80,8 +314,9 @@ pub struct TransportMetrics {
     pub tcp_messages_dropped: Arc<AtomicU64>,
     pub udp_messages_dropped: Arc<AtomicU64>,
     pub clients_disconnected_backpressure: Arc<AtomicU64>,
-    /// Inbound datagrams refused by the seal (`crate::udp_seal`): bare,
-    /// forged, tampered or replayed.
+    /// Inbound datagrams refused: by the seal (`crate::udp_seal`): bare,
+    /// forged, tampered or replayed; or sealed but carrying a message UDP
+    /// does not take (anything but `PlayerInput` and `UdpHandshake`).
     pub udp_datagrams_rejected: Arc<AtomicU64>,
 }
 
@@ -205,8 +440,9 @@ pub struct ConnectionInfo {
     /// sent here when present (TCP fallback otherwise).
     pub udp_addr: Option<SocketAddr>,
     /// Signalled to drop the connection from the server's side (the admin
-    /// dashboard's kick); the reader loop ends and the usual disconnect
-    /// cleanup runs.
+    /// dashboard's kick, a critical frame that found the queue full, a
+    /// heartbeat timeout); the reader loop ends, the usual disconnect
+    /// cleanup runs and the writer is stopped.
     pub kick: Arc<tokio::sync::Notify>,
     /// Set with `kick` when the server drops the player for good (the
     /// dashboard's kick): the disconnect then gives up their seat instead of
@@ -235,6 +471,8 @@ struct ConnRegistry {
     /// The game loop's tick count (wrapping), stored by the loop every tick
     /// and echoed in `HeartbeatAck`.
     server_tick: Arc<std::sync::atomic::AtomicU32>,
+    /// Failed `Authenticate`s per address, for the lockout.
+    login_failures: Arc<LoginFailures>,
 }
 
 impl ConnRegistry {
@@ -249,6 +487,7 @@ impl ConnRegistry {
             bans: crate::admin::bans::BanList::default(),
             driver_keys: crate::driver_keys::DriverKeys::default(),
             server_tick: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            login_failures: Arc::new(LoginFailures::default()),
         }
     }
 
@@ -484,9 +723,26 @@ impl TransportLayer {
         auth: SharedAuth,
         udp_port: u16,
     ) {
+        let slots = Arc::new(ConnectionSlots::default());
+        let mut refused: u64 = 0;
         loop {
             match listener.accept().await {
                 Ok((stream, addr)) => {
+                    let Some(slot) = slots.claim(
+                        addr.ip(),
+                        MAX_TCP_CONNECTIONS,
+                        MAX_TCP_CONNECTIONS_PER_ADDRESS,
+                    ) else {
+                        refused += 1;
+                        if refused % 100 == 1 {
+                            warn!(
+                                "Refusing TCP connection from {}: connection limit reached ({} refused so far)",
+                                addr, refused
+                            );
+                        }
+                        drop(stream);
+                        continue;
+                    };
                     debug!("New TCP connection from {}", addr);
                     let event_tx = event_tx.clone();
                     let tls_acceptor = tls_acceptor.clone();
@@ -494,6 +750,8 @@ impl TransportLayer {
                     let auth = auth.clone();
 
                     tokio::spawn(async move {
+                        // Held for as long as the connection is open.
+                        let _slot = slot;
                         if let Err(e) = Self::handle_tcp_connection(
                             stream,
                             addr,
@@ -511,6 +769,7 @@ impl TransportLayer {
                 }
                 Err(e) => {
                     error!("Failed to accept TCP connection: {}", e);
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                 }
             }
         }
@@ -527,14 +786,21 @@ impl TransportLayer {
     ) -> Result<(), TransportError> {
         // Generate unique connection ID
         let connection_id = Uuid::new_v4();
+        // The TLS handshake and the `Authenticate` both have to be done by
+        // then: a connection that never logs in does not stay.
+        let auth_deadline = tokio::time::Instant::now() + AUTH_DEADLINE;
 
         // Create per-connection send channel (BOUNDED)
         let (conn_tx, conn_rx) = mpsc::channel::<OutboundFrame>(PER_CLIENT_TCP_CHANNEL_SIZE);
 
         // Handle TLS if available
         if let Some(acceptor) = tls_acceptor {
-            match acceptor.accept(stream).await {
-                Ok(tls_stream) => {
+            match tokio::time::timeout_at(auth_deadline, acceptor.accept(stream)).await {
+                Err(_) => {
+                    debug!("TLS handshake from {} timed out", addr);
+                    Ok(())
+                }
+                Ok(Ok(tls_stream)) => {
                     debug!("TLS connection established for {}", addr);
                     Self::handle_stream(
                         tls_stream,
@@ -546,10 +812,11 @@ impl TransportLayer {
                         registry,
                         auth,
                         udp_port,
+                        auth_deadline,
                     )
                     .await
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     error!("TLS handshake failed for {}: {}", addr, e);
                     Err(TransportError::Io(std::io::Error::other(format!(
                         "TLS handshake failed: {}",
@@ -569,6 +836,7 @@ impl TransportLayer {
                 registry,
                 auth,
                 udp_port,
+                auth_deadline,
             )
             .await
         }
@@ -585,6 +853,7 @@ impl TransportLayer {
         registry: ConnRegistry,
         auth: SharedAuth,
         udp_port: u16,
+        auth_deadline: tokio::time::Instant,
     ) -> Result<(), TransportError>
     where
         S: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static,
@@ -594,7 +863,7 @@ impl TransportLayer {
 
         // Spawn writer task
         let writer_addr = addr;
-        tokio::spawn(async move {
+        let mut writer_task = tokio::spawn(async move {
             while let Some(frame) = conn_rx.recv().await {
                 // Message frames are serialized here; Serialized frames carry
                 // pre-encoded bytes (same rmp_serde named encoding) already.
@@ -625,12 +894,14 @@ impl TransportLayer {
 
         // Reader task (runs in this function)
         // Read with length-prefix framing
-        let mut len_buf = [0u8; 4];
         let mut authenticated = false;
         let mut input_bucket = TokenBucket::new(INPUT_RATE_PER_SEC, INPUT_RATE_BURST);
         let mut control_bucket = TokenBucket::new(CONTROL_RATE_PER_SEC, CONTROL_RATE_BURST);
         let mut livery_bucket = TokenBucket::new(LIVERY_RATE_PER_SEC, LIVERY_RATE_BURST);
         let mut violations: u32 = 0;
+        // Only the first frame that does not decode is logged at warn: a
+        // peer sending garbage must not fill the log.
+        let mut logged_undecodable = false;
 
         let kick = Arc::new(tokio::sync::Notify::new());
         let release_seat = Arc::new(AtomicBool::new(false));
@@ -638,350 +909,37 @@ impl TransportLayer {
         // the key and the challenge it has to sign.
         let mut pending_key: Option<(crate::data::DriverId, String, String)> = None;
         loop {
-            // Read length prefix (or stop when the admin kicks this client)
+            // One frame; or the server drops the connection (a kick, a full
+            // queue, a heartbeat timeout); or it has not logged in in time.
+            let max_len = if authenticated {
+                MAX_FRAME_BYTES
+            } else {
+                MAX_PRE_AUTH_FRAME_BYTES
+            };
             let read = tokio::select! {
-                r = reader.read_exact(&mut len_buf) => r,
+                r = read_frame(&mut reader, max_len) => r,
                 _ = kick.notified() => {
                     debug!("Connection {} dropped by the server", addr);
                     break;
                 }
-            };
-            match read {
-                Ok(_) => {
-                    let len = u32::from_be_bytes(len_buf) as usize;
-
-                    // Sanity check to prevent memory exhaustion
-                    if len > 1_000_000 {
-                        // 1MB max message size
-                        warn!("Message too large from {}: {} bytes", addr, len);
-                        break;
-                    }
-
-                    // Read message data
-                    let mut msg_buf = vec![0u8; len];
-                    match reader.read_exact(&mut msg_buf).await {
-                        Ok(_) => {
-                            match rmp_serde::from_slice::<ClientMessage>(&msg_buf) {
-                                Ok(msg) => {
-                                    // Rate limiting: high-frequency input gets its own
-                                    // (generous) bucket; control traffic a strict one.
-                                    let bucket = match &msg {
-                                        ClientMessage::PlayerInput { .. }
-                                        | ClientMessage::Heartbeat { .. } => &mut input_bucket,
-                                        ClientMessage::UploadLivery { .. }
-                                        | ClientMessage::RequestLivery { .. } => &mut livery_bucket,
-                                        _ => &mut control_bucket,
-                                    };
-                                    if !bucket.try_take() {
-                                        violations += 1;
-                                        if violations >= MAX_VIOLATIONS {
-                                            warn!(
-                                                "Disconnecting {} after {} rate-limit violations",
-                                                addr, violations
-                                            );
-                                            break;
-                                        }
-                                        if violations % 50 == 1 {
-                                            warn!(
-                                                "Rate limiting {} ({} violations)",
-                                                addr, violations
-                                            );
-                                        }
-                                        continue;
-                                    }
-
-                                    // Everything except Authenticate requires a
-                                    // completed authentication first.
-                                    if !authenticated
-                                        && !matches!(&msg, ClientMessage::Authenticate { .. })
-                                    {
-                                        violations += 10;
-                                        warn!(
-                                            "Dropping pre-auth message from {}: {:?}",
-                                            addr,
-                                            std::mem::discriminant(&msg)
-                                        );
-                                        if violations >= MAX_VIOLATIONS {
-                                            break;
-                                        }
-                                        continue;
-                                    }
-
-                                    // Handle authentication - register connection
-                                    if let ClientMessage::Authenticate {
-                                        token,
-                                        player_name,
-                                        protocol_version,
-                                        resume_token,
-                                        driver_id,
-                                        driver_key,
-                                    } = &msg
-                                    {
-                                        if *protocol_version != PROTOCOL_VERSION {
-                                            warn!(
-                                                "Rejecting authentication from {} (protocol version {} != server {})",
-                                                addr, protocol_version, PROTOCOL_VERSION
-                                            );
-                                            let _ = conn_tx
-                                                .send(OutboundFrame::Message(
-                                                    ServerMessage::AuthFailure {
-                                                        reason: format!(
-                                                            "protocol version mismatch: server speaks v{}, client sent v{} — please update your client",
-                                                            PROTOCOL_VERSION, protocol_version
-                                                        ),
-                                                    },
-                                                ))
-                                                .await;
-                                            break;
-                                        }
-                                        let token_ok = {
-                                            let auth =
-                                                auth.read().unwrap_or_else(|e| e.into_inner());
-                                            match auth.mode {
-                                                AuthMode::Dev => true,
-                                                AuthMode::Token => {
-                                                    !token.is_empty()
-                                                        && auth.tokens.iter().any(|t| t == token)
-                                                }
-                                            }
-                                        };
-                                        if !token_ok {
-                                            warn!(
-                                                "Rejecting authentication from {} (invalid token)",
-                                                addr
-                                            );
-                                            let _ = conn_tx
-                                                .send(OutboundFrame::Message(
-                                                    ServerMessage::AuthFailure {
-                                                        reason: "invalid token".to_string(),
-                                                    },
-                                                ))
-                                                .await;
-                                            break;
-                                        }
-                                        if let Some(ban) =
-                                            registry.bans.check(addr.ip(), player_name)
-                                        {
-                                            warn!(
-                                                "Rejecting authentication from {} ({}): banned",
-                                                addr, player_name
-                                            );
-                                            let _ = conn_tx
-                                                .send(OutboundFrame::Message(
-                                                    ServerMessage::AuthFailure {
-                                                        reason: format!(
-                                                            "you are banned from this server: {}",
-                                                            ban.reason
-                                                        ),
-                                                    },
-                                                ))
-                                                .await;
-                                            break;
-                                        }
-                                        authenticated = true;
-                                        // A known resume token is the same
-                                        // player again: their id, and with
-                                        // it their seat in a session.
-                                        let resumed = match resume_token.as_deref() {
-                                            Some(t) if !t.is_empty() => registry
-                                                .resume_tokens
-                                                .read()
-                                                .await
-                                                .get(t)
-                                                .map(|pid| (*pid, t.to_string())),
-                                            _ => None,
-                                        };
-                                        let resuming = resumed.is_some();
-                                        let (player_id, resume_token) =
-                                            resumed.unwrap_or_else(|| {
-                                                (Uuid::new_v4(), Uuid::new_v4().to_string())
-                                            });
-                                        registry
-                                            .resume_tokens
-                                            .write()
-                                            .await
-                                            .insert(resume_token.clone(), player_id);
-                                        let udp_token = Uuid::new_v4().to_string();
-                                        let udp_key = udp_seal::generate_key();
-                                        // A driver id with a key counts once
-                                        // its proof arrives; one without a
-                                        // key only while no key has it here.
-                                        let (driver_id, key_challenge) = match (
-                                            *driver_id, driver_key,
-                                        ) {
-                                            (Some(id), Some(key)) => {
-                                                let challenge = crate::driver_keys::challenge();
-                                                pending_key =
-                                                    Some((id, key.clone(), challenge.clone()));
-                                                (None, challenge)
-                                            }
-                                            (Some(id), None)
-                                                if registry.driver_keys.key_of(id).is_some() =>
-                                            {
-                                                let _ = conn_tx.try_send(OutboundFrame::Message(
-                                                    ServerMessage::ServerNotice {
-                                                        message: "This driver's records here belong to its key, which your client did not send: racing without them".to_string(),
-                                                    },
-                                                ));
-                                                (None, String::new())
-                                            }
-                                            (id, _) => (id, String::new()),
-                                        };
-                                        let conn_info = ConnectionInfo {
-                                            player_id,
-                                            player_name: player_name.clone(),
-                                            driver_id,
-                                            connected_at: Instant::now(),
-                                            last_heartbeat: Instant::now(),
-                                            ping_ms: None,
-                                            tcp_addr: addr,
-                                            tcp_tx: conn_tx.clone(),
-                                            in_session: None,
-                                            udp_token: udp_token.clone(),
-                                            udp_seal: Arc::new(udp_seal::Inbound::new(&udp_key)),
-                                            udp_addr: None,
-                                            kick: Arc::clone(&kick),
-                                            release_seat: Arc::clone(&release_seat),
-                                        };
-
-                                        registry
-                                            .connections
-                                            .write()
-                                            .await
-                                            .insert(connection_id, conn_info.clone());
-                                        registry
-                                            .addr_to_connection
-                                            .write()
-                                            .await
-                                            .insert(addr, connection_id);
-                                        // Also track player_id -> connection_id mapping for broadcast lookups
-                                        let replaced = registry
-                                            .player_to_connection
-                                            .write()
-                                            .await
-                                            .insert(player_id, connection_id);
-                                        // The player is back before the old
-                                        // connection timed out: it is dropped
-                                        // now, its seat kept for this one.
-                                        if let Some(old) = replaced.filter(|c| *c != connection_id)
-                                        {
-                                            if let Some(old_conn) =
-                                                registry.connections.read().await.get(&old)
-                                            {
-                                                old_conn.kick.notify_one();
-                                            }
-                                        }
-                                        registry
-                                            .udp_token_to_connection
-                                            .write()
-                                            .await
-                                            .insert(udp_token.clone(), connection_id);
-                                        debug!(
-                                            "Player {} authenticated as {} (connection: {}, resumed: {})",
-                                            player_name, player_id, connection_id, resuming
-                                        );
-
-                                        // Send auth success response
-                                        let response =
-                                            ServerMessage::AuthSuccess(AuthSuccessData {
-                                                player_id,
-                                                server_version: 1,
-                                                protocol_version: PROTOCOL_VERSION,
-                                                udp_token,
-                                                udp_port,
-                                                udp_key,
-                                                resume_token,
-                                                key_challenge,
-                                            });
-                                        // Critical message - if queue full, client is too slow
-                                        if conn_tx
-                                            .send(OutboundFrame::Message(response))
-                                            .await
-                                            .is_err()
-                                        {
-                                            warn!("Failed to send AuthSuccess to slow client {}, disconnecting", addr);
-                                            break;
-                                        }
-                                    } else if let ClientMessage::ProveDriverKey { signature } = &msg
-                                    {
-                                        // Checked here, in order: a join sent
-                                        // after it sees the id.
-                                        let notice = match pending_key.take() {
-                                            Some((id, key, challenge))
-                                                if crate::driver_keys::verify(&key, &challenge, id, signature) =>
-                                            {
-                                                match registry.driver_keys.bind(id, &key) {
-                                                    crate::driver_keys::Binding::Taken => Some("This driver id belongs to another key on this server: racing without it"),
-                                                    _ => {
-                                                        if let Some(conn) = registry
-                                                            .connections
-                                                            .write()
-                                                            .await
-                                                            .get_mut(&connection_id)
-                                                        {
-                                                            conn.driver_id = Some(id);
-                                                        }
-                                                        debug!("Driver {} proved its key ({})", id, addr);
-                                                        None
-                                                    }
-                                                }
-                                            }
-                                            Some(_) => Some("Your driver key's proof did not check out: racing without your driver id"),
-                                            None => None,
-                                        };
-                                        if let Some(message) = notice {
-                                            warn!("{}: {}", addr, message);
-                                            let _ = conn_tx.try_send(OutboundFrame::Message(
-                                                ServerMessage::ServerNotice {
-                                                    message: message.to_string(),
-                                                },
-                                            ));
-                                        }
-                                        continue;
-                                    } else if let ClientMessage::Heartbeat { ping_ms, .. } = &msg {
-                                        // Update last heartbeat time
-                                        if let Some(conn) = registry
-                                            .connections
-                                            .write()
-                                            .await
-                                            .get_mut(&connection_id)
-                                        {
-                                            conn.last_heartbeat = Instant::now();
-                                            if ping_ms.is_some() {
-                                                conn.ping_ms = *ping_ms;
-                                            }
-                                        }
-
-                                        // Send heartbeat ack (droppable - can be skipped if queue full)
-                                        let response = ServerMessage::HeartbeatAck {
-                                            server_tick: registry
-                                                .server_tick
-                                                .load(std::sync::atomic::Ordering::Relaxed),
-                                        };
-                                        let _ = conn_tx.try_send(OutboundFrame::Message(response));
-                                    }
-
-                                    if event_tx
-                                        .send(TransportEvent::Message(connection_id, Box::new(msg)))
-                                        .await
-                                        .is_err()
-                                    {
-                                        error!("Failed to send message to handler");
-                                        break;
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!("Failed to deserialize message from {}: {}", addr, e);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            debug!("Failed to read message data from {}: {}", addr, e);
-                            break;
-                        }
-                    }
+                _ = tokio::time::sleep_until(auth_deadline), if !authenticated => {
+                    debug!(
+                        "Connection {} did not authenticate within {:?}",
+                        addr, AUTH_DEADLINE
+                    );
+                    break;
                 }
-                Err(e) => {
+            };
+            let msg_buf = match read {
+                Ok(buf) => buf,
+                Err(FrameError::TooLarge(len)) => {
+                    warn!(
+                        "Message too large from {}: {} bytes (limit {})",
+                        addr, len, max_len
+                    );
+                    break;
+                }
+                Err(FrameError::Io(e)) => {
                     if e.kind() != std::io::ErrorKind::UnexpectedEof {
                         debug!("Connection closed by {}: {}", addr, e);
                     } else {
@@ -989,6 +947,347 @@ impl TransportLayer {
                     }
                     break;
                 }
+            };
+
+            let mut msg = match rmp_serde::from_slice::<ClientMessage>(&msg_buf) {
+                Ok(msg) => msg,
+                Err(e) => {
+                    // Counted like any protocol violation; the error is
+                    // printed with `{:?}` so text from the frame cannot
+                    // start a log line of its own.
+                    violations += PROTOCOL_VIOLATION;
+                    if !logged_undecodable {
+                        logged_undecodable = true;
+                        warn!(
+                            "Failed to deserialize message from {}: {:?} (further ones from this connection are logged at debug)",
+                            addr, e
+                        );
+                    } else {
+                        debug!("Failed to deserialize message from {}: {:?}", addr, e);
+                    }
+                    if violations >= MAX_VIOLATIONS {
+                        warn!(
+                            "Disconnecting {} after {} protocol violations",
+                            addr, violations
+                        );
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            // Rate limiting: high-frequency input gets its own
+            // (generous) bucket; control traffic a strict one.
+            let bucket = match &msg {
+                ClientMessage::PlayerInput { .. } | ClientMessage::Heartbeat { .. } => {
+                    &mut input_bucket
+                }
+                ClientMessage::UploadLivery { .. } | ClientMessage::RequestLivery { .. } => {
+                    &mut livery_bucket
+                }
+                _ => &mut control_bucket,
+            };
+            if !bucket.try_take() {
+                violations += 1;
+                if violations >= MAX_VIOLATIONS {
+                    warn!(
+                        "Disconnecting {} after {} rate-limit violations",
+                        addr, violations
+                    );
+                    break;
+                }
+                if violations % 50 == 1 {
+                    warn!("Rate limiting {} ({} violations)", addr, violations);
+                }
+                continue;
+            }
+
+            // Everything except Authenticate requires a
+            // completed authentication first.
+            if !authenticated && !matches!(&msg, ClientMessage::Authenticate { .. }) {
+                violations += PROTOCOL_VIOLATION;
+                warn!(
+                    "Dropping pre-auth message from {}: {:?}",
+                    addr,
+                    std::mem::discriminant(&msg)
+                );
+                if violations >= MAX_VIOLATIONS {
+                    break;
+                }
+                continue;
+            }
+
+            // One login per connection: a second `Authenticate` would make
+            // a second player whose lobby entry nothing removes.
+            if authenticated && matches!(&msg, ClientMessage::Authenticate { .. }) {
+                violations += PROTOCOL_VIOLATION;
+                warn!("Refusing a second Authenticate from {}", addr);
+                let _ = conn_tx.try_send(OutboundFrame::Message(ServerMessage::Error {
+                    code: 409,
+                    message: "Already logged in on this connection".to_string(),
+                }));
+                if violations >= MAX_VIOLATIONS {
+                    break;
+                }
+                continue;
+            }
+
+            // The name is cleaned once, here: the registry, the log and the
+            // game loop (which gets this message) all see the same one.
+            if let ClientMessage::Authenticate { player_name, .. } = &mut msg {
+                *player_name = sanitize_player_name(player_name);
+            }
+
+            // Handle authentication - register connection
+            if let ClientMessage::Authenticate {
+                token,
+                player_name,
+                protocol_version,
+                resume_token,
+                driver_id,
+                driver_key,
+            } = &msg
+            {
+                if *protocol_version != PROTOCOL_VERSION {
+                    warn!(
+                        "Rejecting authentication from {} (protocol version {} != server {})",
+                        addr, protocol_version, PROTOCOL_VERSION
+                    );
+                    let _ = conn_tx
+                        .send(OutboundFrame::Message(ServerMessage::AuthFailure {
+                            reason: format!(
+                                "protocol version mismatch: server speaks v{}, client sent v{} — please update your client",
+                                PROTOCOL_VERSION, protocol_version
+                            ),
+                        }))
+                        .await;
+                    break;
+                }
+                let now = Instant::now();
+                if registry.login_failures.locked(addr.ip(), now) {
+                    warn!(
+                        "Rejecting authentication from {} (too many failed logins)",
+                        addr
+                    );
+                    let _ = conn_tx
+                        .send(OutboundFrame::Message(ServerMessage::AuthFailure {
+                            reason: "too many failed logins from your address: try again later"
+                                .to_string(),
+                        }))
+                        .await;
+                    break;
+                }
+                let token_ok = {
+                    let auth = auth.read().unwrap_or_else(|e| e.into_inner());
+                    match auth.mode {
+                        AuthMode::Dev => true,
+                        // Every configured token is compared, each in
+                        // constant time.
+                        AuthMode::Token => {
+                            !token.is_empty()
+                                && auth
+                                    .tokens
+                                    .iter()
+                                    .fold(false, |ok, t| crate::admin::secrets_equal(t, token) | ok)
+                        }
+                    }
+                };
+                if !token_ok {
+                    registry.login_failures.record_failure(addr.ip(), now);
+                    warn!("Rejecting authentication from {} (invalid token)", addr);
+                    let _ = conn_tx
+                        .send(OutboundFrame::Message(ServerMessage::AuthFailure {
+                            reason: "invalid token".to_string(),
+                        }))
+                        .await;
+                    break;
+                }
+                registry.login_failures.clear(addr.ip());
+                if let Some(ban) = registry.bans.check(addr.ip(), player_name) {
+                    warn!(
+                        "Rejecting authentication from {} ({}): banned",
+                        addr, player_name
+                    );
+                    let _ = conn_tx
+                        .send(OutboundFrame::Message(ServerMessage::AuthFailure {
+                            reason: format!("you are banned from this server: {}", ban.reason),
+                        }))
+                        .await;
+                    break;
+                }
+                authenticated = true;
+                // A known resume token is the same
+                // player again: their id, and with
+                // it their seat in a session.
+                let resumed = match resume_token.as_deref() {
+                    Some(t) if !t.is_empty() => registry
+                        .resume_tokens
+                        .read()
+                        .await
+                        .get(t)
+                        .map(|pid| (*pid, t.to_string())),
+                    _ => None,
+                };
+                let resuming = resumed.is_some();
+                let (player_id, resume_token) =
+                    resumed.unwrap_or_else(|| (Uuid::new_v4(), Uuid::new_v4().to_string()));
+                registry
+                    .resume_tokens
+                    .write()
+                    .await
+                    .insert(resume_token.clone(), player_id);
+                let udp_token = Uuid::new_v4().to_string();
+                let udp_key = udp_seal::generate_key();
+                // A driver id with a key counts once
+                // its proof arrives; one without a
+                // key only while no key has it here.
+                let (driver_id, key_challenge) = match (*driver_id, driver_key) {
+                    (Some(id), Some(key)) => {
+                        let challenge = crate::driver_keys::challenge();
+                        pending_key = Some((id, key.clone(), challenge.clone()));
+                        (None, challenge)
+                    }
+                    (Some(id), None) if registry.driver_keys.key_of(id).is_some() => {
+                        let _ = conn_tx.try_send(OutboundFrame::Message(
+                            ServerMessage::ServerNotice {
+                                message: "This driver's records here belong to its key, which your client did not send: racing without them".to_string(),
+                            },
+                        ));
+                        (None, String::new())
+                    }
+                    (id, _) => (id, String::new()),
+                };
+                let conn_info = ConnectionInfo {
+                    player_id,
+                    player_name: player_name.clone(),
+                    driver_id,
+                    connected_at: Instant::now(),
+                    last_heartbeat: Instant::now(),
+                    ping_ms: None,
+                    tcp_addr: addr,
+                    tcp_tx: conn_tx.clone(),
+                    in_session: None,
+                    udp_token: udp_token.clone(),
+                    udp_seal: Arc::new(udp_seal::Inbound::new(&udp_key)),
+                    udp_addr: None,
+                    kick: Arc::clone(&kick),
+                    release_seat: Arc::clone(&release_seat),
+                };
+
+                registry
+                    .connections
+                    .write()
+                    .await
+                    .insert(connection_id, conn_info.clone());
+                registry
+                    .addr_to_connection
+                    .write()
+                    .await
+                    .insert(addr, connection_id);
+                // Also track player_id -> connection_id mapping for broadcast lookups
+                let replaced = registry
+                    .player_to_connection
+                    .write()
+                    .await
+                    .insert(player_id, connection_id);
+                // The player is back before the old
+                // connection timed out: it is dropped
+                // now, its seat kept for this one.
+                if let Some(old) = replaced.filter(|c| *c != connection_id) {
+                    if let Some(old_conn) = registry.connections.read().await.get(&old) {
+                        old_conn.kick.notify_one();
+                    }
+                }
+                registry
+                    .udp_token_to_connection
+                    .write()
+                    .await
+                    .insert(udp_token.clone(), connection_id);
+                debug!(
+                    "Player {} authenticated as {} (connection: {}, resumed: {})",
+                    player_name, player_id, connection_id, resuming
+                );
+
+                // Send auth success response
+                let response = ServerMessage::AuthSuccess(AuthSuccessData {
+                    player_id,
+                    server_version: 1,
+                    protocol_version: PROTOCOL_VERSION,
+                    udp_token,
+                    udp_port,
+                    udp_key,
+                    resume_token,
+                    key_challenge,
+                });
+                // Critical message: the queue holds at most a notice
+                // here, so a full one means the client is gone.
+                if conn_tx.try_send(OutboundFrame::Message(response)).is_err() {
+                    warn!(
+                        "Failed to send AuthSuccess to slow client {}, disconnecting",
+                        addr
+                    );
+                    break;
+                }
+            } else if let ClientMessage::ProveDriverKey { signature } = &msg {
+                // Checked here, in order: a join sent
+                // after it sees the id.
+                let notice = match pending_key.take() {
+                    Some((id, key, challenge))
+                        if crate::driver_keys::verify(&key, &challenge, id, signature) =>
+                    {
+                        match registry.driver_keys.bind(id, &key) {
+                            crate::driver_keys::Binding::Taken => Some("This driver id belongs to another key on this server: racing without it"),
+                            _ => {
+                                if let Some(conn) = registry
+                                    .connections
+                                    .write()
+                                    .await
+                                    .get_mut(&connection_id)
+                                {
+                                    conn.driver_id = Some(id);
+                                }
+                                debug!("Driver {} proved its key ({})", id, addr);
+                                None
+                            }
+                        }
+                    }
+                    Some(_) => Some(
+                        "Your driver key's proof did not check out: racing without your driver id",
+                    ),
+                    None => None,
+                };
+                if let Some(message) = notice {
+                    warn!("{}: {}", addr, message);
+                    let _ = conn_tx.try_send(OutboundFrame::Message(ServerMessage::ServerNotice {
+                        message: message.to_string(),
+                    }));
+                }
+                continue;
+            } else if let ClientMessage::Heartbeat { ping_ms, .. } = &msg {
+                // Update last heartbeat time
+                if let Some(conn) = registry.connections.write().await.get_mut(&connection_id) {
+                    conn.last_heartbeat = Instant::now();
+                    if ping_ms.is_some() {
+                        conn.ping_ms = *ping_ms;
+                    }
+                }
+
+                // Send heartbeat ack (droppable - can be skipped if queue full)
+                let response = ServerMessage::HeartbeatAck {
+                    server_tick: registry
+                        .server_tick
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                };
+                let _ = conn_tx.try_send(OutboundFrame::Message(response));
+            }
+
+            if event_tx
+                .send(TransportEvent::Message(connection_id, Box::new(msg)))
+                .await
+                .is_err()
+            {
+                error!("Failed to send message to handler");
+                break;
             }
         }
 
@@ -1010,16 +1309,44 @@ impl TransportLayer {
                 .await;
         }
 
+        // The writer puts what is still queued (an `AuthFailure`, a kick's
+        // notice) on the wire, then stops; one stuck on a peer that does not
+        // read is stopped after `WRITER_GRACE`, which closes the socket.
+        drop(conn_tx);
+        if tokio::time::timeout(WRITER_GRACE, &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+        }
+
         Ok(())
     }
 
+    /// The seal a connection's datagrams must carry.
+    async fn udp_seal_of(
+        registry: &ConnRegistry,
+        conn_id: ConnectionId,
+    ) -> Option<Arc<udp_seal::Inbound>> {
+        registry
+            .connections
+            .read()
+            .await
+            .get(&conn_id)
+            .map(|c| Arc::clone(&c.udp_seal))
+    }
+
     /// Receive UDP datagrams. Every inbound datagram must be sealed
-    /// (`crate::udp_seal`); anything else is counted and dropped.
-    /// `UdpHandshake` binds the sender's address to the connection that owns
-    /// the presented token, once the seal verifies under that connection's
-    /// key (and is acked over UDP); all other messages are only accepted
-    /// from bound addresses, under the bound connection's key, and are
-    /// forwarded into the shared game-loop event channel.
+    /// (`crate::udp_seal`); anything else is counted and dropped. A datagram
+    /// from a bound address is checked under the bound connection's key
+    /// before its payload is decoded. One from anywhere else (or under
+    /// another key) can only be a `UdpHandshake`: its token names the
+    /// connection whose key has to verify it, and once it does the sender's
+    /// address is bound to that connection (and acked over UDP). UDP carries
+    /// `PlayerInput` and the handshake only: any other message is dropped,
+    /// so control traffic stays on TCP and its rate limit. Inputs are
+    /// rate-limited per connection once their seal holds, so a forged source
+    /// address cannot spend a player's allowance.
     async fn udp_receiver(
         socket: Arc<UdpSocket>,
         registry: ConnRegistry,
@@ -1028,75 +1355,100 @@ impl TransportLayer {
         metrics: TransportMetrics,
     ) {
         let mut buf = vec![0u8; 2048];
-        // Per-address rate limiting, mirroring the TCP input bucket.
-        let mut buckets: HashMap<SocketAddr, TokenBucket> = HashMap::new();
+        // Per-connection rate limiting, mirroring the TCP input bucket.
+        let mut input_buckets: HashMap<ConnectionId, TokenBucket> = HashMap::new();
+        // Handshakes from addresses no key vouches for yet, charged before
+        // the payload is decoded.
+        let mut handshake_buckets: HashMap<SocketAddr, TokenBucket> = HashMap::new();
         loop {
-            match socket.recv_from(&mut buf).await {
-                Ok((n, addr)) => {
-                    // Defensive bound on the bucket map: drop it entirely if
-                    // it somehow grows past any realistic client count.
-                    if buckets.len() > 4096 {
-                        buckets.clear();
-                    }
-                    let bucket = buckets
-                        .entry(addr)
-                        .or_insert_with(|| TokenBucket::new(INPUT_RATE_PER_SEC, INPUT_RATE_BURST));
-                    if !bucket.try_take() {
-                        continue;
-                    }
+            let (n, addr) = match socket.recv_from(&mut buf).await {
+                Ok(received) => received,
+                Err(e) => {
+                    debug!("UDP receive error: {}", e);
+                    continue;
+                }
+            };
 
-                    let (seq, tag, payload) = match udp_seal::split(&buf[..n]) {
-                        Ok(parts) => parts,
-                        Err(_) => {
+            let (seq, tag, payload) = match udp_seal::split(&buf[..n]) {
+                Ok(parts) => parts,
+                Err(_) => {
+                    metrics
+                        .udp_datagrams_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                    debug!("Dropping unsealed UDP datagram from {}", addr);
+                    continue;
+                }
+            };
+
+            // A bound address: its connection's key decides, before
+            // anything in the payload is decoded.
+            let bound = registry
+                .udp_addr_to_connection
+                .read()
+                .await
+                .get(&addr)
+                .copied();
+            let mut sealed_by = None;
+            if let Some(conn_id) = bound {
+                if let Some(seal) = Self::udp_seal_of(&registry, conn_id).await {
+                    match seal.accept(seq, tag, payload) {
+                        Ok(()) => sealed_by = Some(conn_id),
+                        // Under another key: perhaps a new connection's
+                        // handshake from the same socket, tried below.
+                        Err(udp_seal::Reject::BadTag) => {}
+                        Err(why) => {
                             metrics
                                 .udp_datagrams_rejected
                                 .fetch_add(1, Ordering::Relaxed);
-                            debug!("Dropping unsealed UDP datagram from {}", addr);
+                            debug!(
+                                "Dropping UDP datagram from {} for connection {}: {:?}",
+                                addr, conn_id, why
+                            );
                             continue;
                         }
-                    };
+                    }
+                }
+            }
 
-                    let msg = match rmp_serde::from_slice::<ClientMessage>(payload) {
-                        Ok(msg) => msg,
-                        Err(e) => {
-                            debug!("Failed to deserialize UDP message from {}: {}", addr, e);
-                            continue;
-                        }
-                    };
-
-                    // The connection the datagram claims to be from: named
-                    // by the token in a handshake, by the bound address
-                    // otherwise. Its seal decides whether the claim holds.
-                    let is_handshake = matches!(msg, ClientMessage::UdpHandshake { .. });
-                    let conn_id = match &msg {
-                        ClientMessage::UdpHandshake { token } => registry
-                            .udp_token_to_connection
-                            .read()
-                            .await
-                            .get(token)
-                            .copied(),
-                        _ => registry
-                            .udp_addr_to_connection
-                            .read()
-                            .await
-                            .get(&addr)
-                            .copied(),
-                    };
-                    let Some(conn_id) = conn_id else {
-                        if is_handshake {
-                            debug!("UDP handshake from {} with unknown token", addr);
-                        } else {
-                            debug!("Dropping UDP message from unbound address {}", addr);
-                        }
+            let (conn_id, msg) = match sealed_by {
+                Some(conn_id) => match rmp_serde::from_slice::<ClientMessage>(payload) {
+                    Ok(msg) => (conn_id, msg),
+                    Err(e) => {
+                        debug!("Failed to deserialize UDP message from {}: {:?}", addr, e);
                         continue;
+                    }
+                },
+                None => {
+                    if handshake_buckets.len() > 4096 {
+                        handshake_buckets.clear();
+                    }
+                    let bucket = handshake_buckets.entry(addr).or_insert_with(|| {
+                        TokenBucket::new(UDP_HANDSHAKE_RATE_PER_SEC, UDP_HANDSHAKE_RATE_BURST)
+                    });
+                    if !bucket.try_take() {
+                        continue;
+                    }
+                    let token = match rmp_serde::from_slice::<ClientMessage>(payload) {
+                        Ok(ClientMessage::UdpHandshake { token }) => token,
+                        _ => {
+                            metrics
+                                .udp_datagrams_rejected
+                                .fetch_add(1, Ordering::Relaxed);
+                            debug!("Dropping UDP datagram from unbound address {}", addr);
+                            continue;
+                        }
                     };
-                    let seal = registry
-                        .connections
+                    let conn_id = registry
+                        .udp_token_to_connection
                         .read()
                         .await
-                        .get(&conn_id)
-                        .map(|c| Arc::clone(&c.udp_seal));
-                    let Some(seal) = seal else {
+                        .get(&token)
+                        .copied();
+                    let Some(conn_id) = conn_id else {
+                        debug!("UDP handshake from {} with unknown token", addr);
+                        continue;
+                    };
+                    let Some(seal) = Self::udp_seal_of(&registry, conn_id).await else {
                         continue;
                     };
                     if let Err(why) = seal.accept(seq, tag, payload) {
@@ -1109,44 +1461,78 @@ impl TransportLayer {
                         );
                         continue;
                     }
+                    (conn_id, ClientMessage::UdpHandshake { token })
+                }
+            };
 
-                    if is_handshake {
-                        // Bind (or re-bind) the sender's address.
-                        let old_addr = {
-                            let mut connections = registry.connections.write().await;
-                            match connections.get_mut(&conn_id) {
-                                Some(conn) => conn.udp_addr.replace(addr),
-                                None => continue,
-                            }
-                        };
-                        {
-                            let mut udp_addrs = registry.udp_addr_to_connection.write().await;
-                            if let Some(old) = old_addr {
-                                if old != addr {
-                                    udp_addrs.remove(&old);
-                                }
-                            }
-                            udp_addrs.insert(addr, conn_id);
-                        }
-                        debug!("UDP address {} bound to connection {}", addr, conn_id);
-                        match rmp_serde::to_vec_named(&ServerMessage::UdpHandshakeAck) {
-                            Ok(ack) => {
-                                let _ = udp_out_tx.try_send((addr, Bytes::from(ack)));
-                            }
-                            Err(e) => error!("Failed to serialize UdpHandshakeAck: {}", e),
-                        }
-                    } else if event_tx
-                        .send(TransportEvent::Message(conn_id, Box::new(msg)))
-                        .await
-                        .is_err()
-                    {
-                        error!("UDP receiver event channel closed");
-                        return;
+            if input_buckets.len() > 4096 {
+                input_buckets.clear();
+            }
+            let bucket = input_buckets
+                .entry(conn_id)
+                .or_insert_with(|| TokenBucket::new(INPUT_RATE_PER_SEC, INPUT_RATE_BURST));
+            if !bucket.try_take() {
+                continue;
+            }
+
+            if let ClientMessage::UdpHandshake { token } = &msg {
+                // From a bound address, a handshake must name that
+                // address's own connection.
+                let named = registry
+                    .udp_token_to_connection
+                    .read()
+                    .await
+                    .get(token)
+                    .copied();
+                if named != Some(conn_id) {
+                    continue;
+                }
+                // Bind (or re-bind) the sender's address.
+                let old_addr = {
+                    let mut connections = registry.connections.write().await;
+                    match connections.get_mut(&conn_id) {
+                        Some(conn) => conn.udp_addr.replace(addr),
+                        None => continue,
                     }
+                };
+                {
+                    let mut udp_addrs = registry.udp_addr_to_connection.write().await;
+                    if let Some(old) = old_addr {
+                        if old != addr {
+                            udp_addrs.remove(&old);
+                        }
+                    }
+                    udp_addrs.insert(addr, conn_id);
                 }
-                Err(e) => {
-                    debug!("UDP receive error: {}", e);
+                debug!("UDP address {} bound to connection {}", addr, conn_id);
+                match rmp_serde::to_vec_named(&ServerMessage::UdpHandshakeAck) {
+                    Ok(ack) => {
+                        let _ = udp_out_tx.try_send((addr, Bytes::from(ack)));
+                    }
+                    Err(e) => error!("Failed to serialize UdpHandshakeAck: {}", e),
                 }
+                continue;
+            }
+
+            if !matches!(msg, ClientMessage::PlayerInput { .. }) {
+                metrics
+                    .udp_datagrams_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                debug!(
+                    "Dropping {:?} over UDP from {}: only input travels by UDP",
+                    std::mem::discriminant(&msg),
+                    addr
+                );
+                continue;
+            }
+
+            if event_tx
+                .send(TransportEvent::Message(conn_id, Box::new(msg)))
+                .await
+                .is_err()
+            {
+                error!("UDP receiver event channel closed");
+                return;
             }
         }
     }
@@ -1211,53 +1597,48 @@ impl TransportLayer {
         .await
     }
 
+    /// Queues a frame for one connection without waiting on the peer. A
+    /// critical frame that finds the queue full closes the connection: the
+    /// client is not reading, and the game loop must not stop for it.
     async fn send_frame(
         &self,
         connection_id: ConnectionId,
         frame: OutboundFrame,
         priority: MessagePriority,
     ) -> Result<(), TransportError> {
-        // Find the connection and use its dedicated channel
-        if let Some(conn_info) = self.registry.connections.read().await.get(&connection_id) {
-            match priority {
-                MessagePriority::Critical => {
-                    // Critical messages must be delivered or client disconnected
-                    match conn_info.tcp_tx.send(frame).await {
-                        Ok(_) => Ok(()),
-                        Err(_) => {
-                            // Channel full or closed - this is a slow/dead client
-                            warn!("Critical message could not be sent to connection {}, client should be disconnected", connection_id);
-                            self.metrics
-                                .clients_disconnected_backpressure
-                                .fetch_add(1, Ordering::Relaxed);
-                            Err(TransportError::QueueFull)
-                        }
-                    }
+        // The queue and the kick, taken out so no lock is held past here.
+        let (tx, kick) = {
+            let connections = self.registry.connections.read().await;
+            let Some(conn_info) = connections.get(&connection_id) else {
+                return Err(TransportError::ConnectionNotFound);
+            };
+            (conn_info.tcp_tx.clone(), Arc::clone(&conn_info.kick))
+        };
+        match queue_frame(&tx, frame, priority) {
+            Queued::Sent => Ok(()),
+            Queued::Dropped => {
+                self.metrics
+                    .tcp_messages_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+                let dropped = self.metrics.tcp_dropped();
+                if dropped % 100 == 1 {
+                    warn!("TCP queue full for connection {}, dropped droppable message (total dropped: {})",
+                        connection_id, dropped);
                 }
-                MessagePriority::Droppable => {
-                    // Droppable messages can be dropped if queue is full
-                    match conn_info.tcp_tx.try_send(frame) {
-                        Ok(_) => Ok(()),
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            // Queue full, drop the message and log it
-                            self.metrics
-                                .tcp_messages_dropped
-                                .fetch_add(1, Ordering::Relaxed);
-                            let dropped = self.metrics.tcp_dropped();
-                            if dropped % 100 == 1 {
-                                warn!("TCP queue full for connection {}, dropped droppable message (total dropped: {})", 
-                                    connection_id, dropped);
-                            }
-                            Ok(()) // Not an error - dropping is expected behavior
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            Err(TransportError::ConnectionNotFound)
-                        }
-                    }
-                }
+                Ok(()) // Not an error - dropping is expected behavior
             }
-        } else {
-            Err(TransportError::ConnectionNotFound)
+            Queued::Full => {
+                warn!(
+                    "Critical message could not be queued for connection {}: client is not reading, disconnecting",
+                    connection_id
+                );
+                self.metrics
+                    .clients_disconnected_backpressure
+                    .fetch_add(1, Ordering::Relaxed);
+                kick.notify_one();
+                Err(TransportError::QueueFull)
+            }
+            Queued::Closed => Err(TransportError::ConnectionNotFound),
         }
     }
 
@@ -1466,6 +1847,10 @@ impl TransportLayer {
         let mut disconnected_players = Vec::new();
         for conn_id in to_remove {
             if let Some(info) = self.registry.remove_connection(conn_id).await {
+                // Its reader and writer stop too: the connection is closed,
+                // not only forgotten. Already out of the registry, it sends
+                // no `Disconnected` of its own.
+                info.kick.notify_one();
                 disconnected_players.push((conn_id, info.player_id, info.in_session));
             }
         }
@@ -1555,25 +1940,19 @@ impl TransportLayer {
     }
 
     async fn broadcast_frame(&self, frame: OutboundFrame, priority: MessagePriority) {
-        let connections = self.registry.connections.read().await;
         let mut dropped_count = 0;
         let mut failed_critical = 0;
-
-        for conn_info in connections.values() {
-            match priority {
-                MessagePriority::Critical => {
-                    // Critical messages should be sent
-                    if conn_info.tcp_tx.send(frame.clone()).await.is_err() {
+        {
+            // Nothing is awaited while the table is read: every frame is
+            // queued without waiting on its peer.
+            let connections = self.registry.connections.read().await;
+            for conn_info in connections.values() {
+                match queue_frame(&conn_info.tcp_tx, frame.clone(), priority) {
+                    Queued::Sent | Queued::Closed => {}
+                    Queued::Dropped => dropped_count += 1,
+                    Queued::Full => {
                         failed_critical += 1;
-                        warn!("Failed to broadcast critical message to connection, client should be disconnected");
-                    }
-                }
-                MessagePriority::Droppable => {
-                    // Try to send, but drop if queue full
-                    if let Err(mpsc::error::TrySendError::Full(_)) =
-                        conn_info.tcp_tx.try_send(frame.clone())
-                    {
-                        dropped_count += 1;
+                        conn_info.kick.notify_one();
                     }
                 }
             }
@@ -1594,7 +1973,7 @@ impl TransportLayer {
                 .clients_disconnected_backpressure
                 .fetch_add(failed_critical, Ordering::Relaxed);
             warn!(
-                "Broadcast failed for {} critical messages, clients marked for disconnect",
+                "Broadcast found {} clients not reading a critical message: disconnecting them",
                 failed_critical
             );
         }
@@ -1800,5 +2179,169 @@ mod tests {
 
         // Should have standard UUID format (8-4-4-4-12 hex digits)
         assert_eq!(id_string.len(), 36); // UUID string length with dashes
+    }
+
+    #[test]
+    fn player_names_are_cleaned_capped_and_never_empty() {
+        // A newline would start a forged log line of its own.
+        let forged = sanitize_player_name("Bob\n2026-01-01 INFO admin logged in");
+        assert!(!forged.contains('\n'));
+        // 32 characters cut after "logged ", then the trailing space goes.
+        assert_eq!(forged, "Bob2026-01-01 INFO admin logged");
+        assert_eq!(sanitize_player_name("  Ann\t\r\u{202E}ole  "), "Annole");
+        assert_eq!(sanitize_player_name("Zoë Ångström"), "Zoë Ångström");
+        let long = "x".repeat(200_000);
+        assert_eq!(
+            sanitize_player_name(&long).chars().count(),
+            MAX_PLAYER_NAME_CHARS
+        );
+        assert_eq!(sanitize_player_name(""), FALLBACK_PLAYER_NAME);
+        assert_eq!(sanitize_player_name(" \n\u{200B} "), FALLBACK_PLAYER_NAME);
+        // Cut at the cap, a trailing space does not stay.
+        let spaced = format!("{} tail", "a".repeat(MAX_PLAYER_NAME_CHARS - 1));
+        assert_eq!(
+            sanitize_player_name(&spaced),
+            "a".repeat(MAX_PLAYER_NAME_CHARS - 1)
+        );
+    }
+
+    #[test]
+    fn failed_logins_lock_an_address_out_for_a_while() {
+        let failures = LoginFailures::default();
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let other: IpAddr = "10.0.0.2".parse().unwrap();
+        let t0 = Instant::now();
+        for i in 0..MAX_FAILED_LOGINS {
+            assert!(!failures.locked(ip, t0), "locked after {i} failures");
+            failures.record_failure(ip, t0);
+        }
+        assert!(failures.locked(ip, t0));
+        assert!(!failures.locked(other, t0));
+        // The lockout runs out, and a failure after it starts a new count.
+        let later = t0 + LOGIN_LOCKOUT + Duration::from_secs(1);
+        assert!(!failures.locked(ip, later));
+        failures.record_failure(ip, later);
+        assert!(!failures.locked(ip, later));
+        // A good login forgets the count.
+        for _ in 0..MAX_FAILED_LOGINS {
+            failures.record_failure(other, t0);
+        }
+        failures.clear(other);
+        assert!(!failures.locked(other, t0));
+    }
+
+    #[test]
+    fn connection_slots_cap_per_address_and_in_all_and_come_back() {
+        let slots = Arc::new(ConnectionSlots::default());
+        let a: IpAddr = "10.0.0.1".parse().unwrap();
+        let b: IpAddr = "10.0.0.2".parse().unwrap();
+        let first = slots.claim(a, 3, 2).expect("first from a");
+        let _second = slots.claim(a, 3, 2).expect("second from a");
+        assert!(slots.claim(a, 3, 2).is_none(), "per-address cap");
+        let _third = slots.claim(b, 3, 2).expect("first from b");
+        assert!(slots.claim(b, 3, 2).is_none(), "total cap");
+        drop(first);
+        assert!(
+            slots.claim(a, 3, 2).is_some(),
+            "a closed slot is free again"
+        );
+    }
+
+    #[test]
+    fn queue_frame_never_waits_and_keeps_room_for_critical_frames() {
+        let frame = || OutboundFrame::Message(ServerMessage::HeartbeatAck { server_tick: 0 });
+        let (tx, rx) = mpsc::channel(DROPPABLE_HEADROOM + 1);
+        // Droppable frames stop once fewer than the headroom are free...
+        assert_eq!(
+            queue_frame(&tx, frame(), MessagePriority::Droppable),
+            Queued::Sent
+        );
+        assert_eq!(
+            queue_frame(&tx, frame(), MessagePriority::Droppable),
+            Queued::Sent
+        );
+        assert_eq!(
+            queue_frame(&tx, frame(), MessagePriority::Droppable),
+            Queued::Dropped
+        );
+        // ...critical ones fill the rest, then find it full.
+        for _ in 0..DROPPABLE_HEADROOM - 1 {
+            assert_eq!(
+                queue_frame(&tx, frame(), MessagePriority::Critical),
+                Queued::Sent
+            );
+        }
+        assert_eq!(
+            queue_frame(&tx, frame(), MessagePriority::Critical),
+            Queued::Full
+        );
+        drop(rx);
+        assert_eq!(
+            queue_frame(&tx, frame(), MessagePriority::Critical),
+            Queued::Closed
+        );
+    }
+
+    /// A client that does not read is disconnected when a critical frame
+    /// finds its queue full; the send returns at once.
+    #[tokio::test]
+    async fn a_full_queue_on_a_critical_frame_kicks_the_connection() {
+        let transport = create_test_transport_layer().await;
+        let (tx, _rx) = mpsc::channel(1);
+        let mut info = test_connection_info("Stuck", "127.0.0.1:9100".parse().unwrap());
+        info.tcp_tx = tx;
+        let kick = Arc::clone(&info.kick);
+        let conn_id = Uuid::new_v4();
+        transport
+            .registry
+            .connections
+            .write()
+            .await
+            .insert(conn_id, info);
+        let critical = || ServerMessage::Error {
+            code: 500,
+            message: "x".to_string(),
+        };
+        assert!(transport.send_tcp(conn_id, critical()).await.is_ok());
+        let full = tokio::time::timeout(
+            Duration::from_secs(1),
+            transport.send_tcp(conn_id, critical()),
+        )
+        .await
+        .expect("a send never waits on the peer");
+        assert!(matches!(full, Err(TransportError::QueueFull)));
+        assert_eq!(transport.metrics.clients_disconnected(), 1);
+        tokio::time::timeout(Duration::from_secs(1), kick.notified())
+            .await
+            .expect("the connection was told to close");
+        // A broadcast does the same, without waiting either.
+        tokio::time::timeout(Duration::from_secs(1), transport.broadcast_tcp(critical()))
+            .await
+            .expect("a broadcast never waits on a peer");
+        assert_eq!(transport.metrics.clients_disconnected(), 2);
+    }
+
+    /// A connection that timed out is told to close, not only forgotten.
+    #[tokio::test]
+    async fn a_timed_out_connection_is_told_to_close() {
+        let transport = create_test_transport_layer().await;
+        let mut info = test_connection_info("Silent", "127.0.0.1:9101".parse().unwrap());
+        info.last_heartbeat = Instant::now()
+            .checked_sub(Duration::from_secs(120))
+            .expect("the clock runs past two minutes");
+        let kick = Arc::clone(&info.kick);
+        let conn_id = Uuid::new_v4();
+        transport
+            .registry
+            .connections
+            .write()
+            .await
+            .insert(conn_id, info);
+        let gone = transport.cleanup_stale_connections().await;
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].0, conn_id);
+        tokio::time::timeout(Duration::from_secs(1), kick.notified())
+            .await
+            .expect("the timed-out connection was told to close");
     }
 }

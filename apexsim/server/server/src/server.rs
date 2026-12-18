@@ -11,7 +11,13 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
+
+/// The most cars a session seats, players and AI each: a grid's worth
+/// (`grid_order::MAX_GRID_ENTRIES`). A `CreateSession` asking for more gets
+/// this many; the dashboard's hosted sessions stay below it
+/// (`admin::hosted::MAX_HOSTED_CARS` each for players and AI).
+pub const MAX_SESSION_CARS: u8 = 64;
 
 pub struct ServerState {
     pub config: ServerConfig,
@@ -382,6 +388,8 @@ impl ServerState {
         if self.sessions.len() >= self.config.server.max_sessions as usize {
             return None;
         }
+        let max_players = max_players.min(MAX_SESSION_CARS);
+        let ai_count = ai_count.min(MAX_SESSION_CARS);
 
         // The track with its sidecars: the game loop has loaded them off the
         // loop by now (`game_loop::track_loads`); anyone else waits here.
@@ -472,6 +480,9 @@ impl ServerState {
         Some(session_id)
     }
 }
+
+/// The process's exit code when its game loop has ended (EX_SOFTWARE).
+const GAME_LOOP_ENDED_EXIT_CODE: i32 = 70;
 
 /// Handle to a running server instance. Keeps the shared state and transport
 /// reachable (e.g. for tests) and reports the actually-bound addresses so the
@@ -619,8 +630,33 @@ pub async fn run_server_from(
     let loop_transport = Arc::clone(&transport);
     let loop_metrics = Arc::clone(&metrics);
     let tick_rate = config.server.tick_rate_hz;
+    let loop_health = health_state.clone();
+    let game_loop = tokio::spawn(async move {
+        crate::game_loop::run_game_loop(
+            loop_state,
+            loop_transport,
+            tick_rate,
+            loop_metrics,
+            loop_health,
+        )
+        .await;
+    });
+    // The loop never returns, and a panic in a handler or a session's tick
+    // is caught inside it. Should it end anyway, the ports would stay open
+    // with nothing answering a login: the process exits instead, for its
+    // supervisor to start it again. A loop cancelled with its runtime (a
+    // test server, a shutdown) is no failure.
+    let supervisor_health = health_state.clone();
     tokio::spawn(async move {
-        crate::game_loop::run_game_loop(loop_state, loop_transport, tick_rate, loop_metrics).await;
+        let failure = match game_loop.await {
+            Ok(()) => "it returned".to_string(),
+            Err(e) if e.is_panic() => format!("it panicked: {}", e),
+            Err(_) => return,
+        };
+        supervisor_health.set_healthy(false).await;
+        error!("The game loop ended ({}); exiting", failure);
+        eprintln!("The game loop ended ({}); exiting", failure);
+        std::process::exit(GAME_LOOP_ENDED_EXIT_CODE);
     });
 
     {

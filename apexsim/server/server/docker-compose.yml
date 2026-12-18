@@ -21,12 +21,31 @@ services:
     depends_on:
       content:
         condition: service_completed_successfully
+    # The game ports are published on every interface; the health port and
+    # the dashboard only on the host's loopback (reach the dashboard through
+    # an ssh tunnel: ssh -L 4942:127.0.0.1:4942 host). The health port also
+    # hands players the replays (/recordings) and showcases the session
+    # browser asks for: to offer those, publish it as "4940:4940/tcp". Publish
+    # the dashboard to the network only with a long APEXSIM_ADMIN_TOKEN.
     ports:
-      - "4938:4938/tcp"
-      - "4939:4939/udp"
-      - "4940:4940/tcp"
-      - "4941:4941/tcp"               # dashboard, redirects to HTTPS
-      - "4942:4942/tcp"               # dashboard, HTTPS
+      - "4938:4938/tcp"               # lobby (TCP, TLS when configured)
+      - "4939:4939/udp"               # telemetry and input
+      - "127.0.0.1:4940:4940/tcp"     # /health /ready /metrics /recordings /showcase
+      - "127.0.0.1:4941:4941/tcp"     # dashboard, redirects to HTTPS
+      - "127.0.0.1:4942:4942/tcp"     # dashboard, HTTPS
+    # Bounds, so a runaway server cannot take the host with it: memory,
+    # processes and threads, the size of its log. Raise mem_limit for a large
+    # max_sessions; add cpus: to cap the cores it may use.
+    mem_limit: 4g
+    pids_limit: 1024
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     environment:
       # server.docker.toml has TLS off and auth "dev" (accept anyone): fine on a
       # LAN, not on the internet.  For TLS, mount certs and set:

@@ -476,7 +476,7 @@ impl RecordStore {
         self.save();
         // The lap this one beat is gone: so is its trace.
         if let (Some(dir), Some(old)) = (&self.dir, previous_ghost) {
-            if Some(&old) != record.ghost_file.as_ref() {
+            if Some(&old) != record.ghost_file.as_ref() && is_plain_file_name(&old) {
                 let _ = std::fs::remove_file(dir.join("ghosts").join(old));
             }
         }
@@ -486,7 +486,10 @@ impl RecordStore {
     /// The trace of a recorded lap, when it has one.
     pub fn ghost(&self, record: &LapRecord) -> Option<GhostLap> {
         let dir = self.dir.as_ref()?;
-        let file = record.ghost_file.as_ref()?;
+        let file = record
+            .ghost_file
+            .as_ref()
+            .filter(|f| is_plain_file_name(f))?;
         let bytes = std::fs::read(dir.join("ghosts").join(file)).ok()?;
         rmp_serde::from_slice(&bytes).ok()
     }
@@ -563,6 +566,14 @@ fn key_of(record: &LapRecord) -> RecordKey {
     )
 }
 
+/// Whether a `ghost_file` read from the records file names a file in the
+/// `ghosts/` folder and nothing else: no separator, no `..`, no drive or
+/// root. The records file is the operator's, but a path from it is never
+/// read or deleted outside the folder.
+fn is_plain_file_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':', '\0'])
+}
+
 /// A stable file name per (driver, track, car): a record replaces its own
 /// trace rather than filling the folder with every lap ever set. The player
 /// name is hashed because it is free text and this is a path.
@@ -635,6 +646,24 @@ mod tests {
                 gear: 4,
                 engine_rpm: 9000.0,
             }],
+        }
+    }
+
+    /// A `ghost_file` from the records file names a file in `ghosts/` only.
+    #[test]
+    fn a_ghost_file_name_cannot_leave_its_folder() {
+        assert!(is_plain_file_name("0123-ab-cd.msgpack"));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../lap_records.json",
+            "a/b",
+            "a\\b",
+            "C:x",
+            "/etc/x",
+        ] {
+            assert!(!is_plain_file_name(bad), "{bad:?}");
         }
     }
 

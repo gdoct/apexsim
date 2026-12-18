@@ -679,7 +679,11 @@ fn read_entry(
     cars: &HashMap<CarConfigId, CarConfig>,
     tracks: &HashMap<TrackConfigId, TrackConfig>,
 ) -> Result<ShowcaseEntry, String> {
-    let file = StreamFile::open(path).map_err(|e| e.to_string())?;
+    // A panic boundary round the reader: one bad file is left out, not the
+    // server's startup with it.
+    let file = std::panic::catch_unwind(|| StreamFile::open(path))
+        .map_err(|_| "the stream reader panicked on it".to_string())?
+        .map_err(|e| e.to_string())?;
     let header = file.header;
     let roster = file.roster;
     let track = tracks
@@ -1127,6 +1131,11 @@ mod tests {
             .write_file(&dir.path().join("OtherCar.apxs"))
             .unwrap();
         std::fs::write(dir.path().join("Broken.apxs"), b"not a stream").unwrap();
+        // The audit's file: magic, version 2, a trailer of 2^64 - 2.
+        let mut hostile = b"APXS\x00\x02".to_vec();
+        hostile.extend_from_slice(&[0u8; 64]);
+        hostile.extend_from_slice(&(u64::MAX - 1).to_be_bytes());
+        std::fs::write(dir.path().join("Hostile.apxs"), hostile).unwrap();
 
         let settings = ShowcaseSettings {
             enabled: true,

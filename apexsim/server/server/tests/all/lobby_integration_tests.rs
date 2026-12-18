@@ -79,13 +79,13 @@ impl LobbyTestClient {
         Ok(())
     }
 
-    async fn create_session(
-        &mut self,
+    /// The `CreateSession` [`Self::create_session`] sends.
+    fn create_message(
         track_id: TrackConfigId,
         max_players: u8,
         session_kind: SessionKind,
-    ) -> Result<SessionId, Box<dyn std::error::Error>> {
-        let msg = ClientMessage::CreateSession {
+    ) -> ClientMessage {
+        ClientMessage::CreateSession {
             track_config_id: track_id,
             max_players,
             session_kind,
@@ -108,7 +108,35 @@ impl LobbyTestClient {
             race_rules: Default::default(),
             classes: Vec::new(),
             ballast: Vec::new(),
-        };
+        }
+    }
+
+    /// Wait for the answer to a create or join: the session joined, or the
+    /// `Error`'s message; anything else the server sends meanwhile (a
+    /// session's telemetry, its roster) is skipped.
+    async fn await_joined(&mut self) -> Result<SessionId, Box<dyn std::error::Error>> {
+        for _ in 0..5000 {
+            match timeout(Duration::from_secs(5), self.receive_message()).await?? {
+                ServerMessage::SessionJoined(data) => {
+                    self.session_id = Some(data.session_id);
+                    return Ok(data.session_id);
+                }
+                ServerMessage::Error { code, message } => {
+                    return Err(format!("{code} {message}").into());
+                }
+                _ => continue,
+            }
+        }
+        Err("No answer to the create or join".into())
+    }
+
+    async fn create_session(
+        &mut self,
+        track_id: TrackConfigId,
+        max_players: u8,
+        session_kind: SessionKind,
+    ) -> Result<SessionId, Box<dyn std::error::Error>> {
+        let msg = Self::create_message(track_id, max_players, session_kind);
 
         self.send_message(&msg).await?;
 
@@ -1223,6 +1251,126 @@ async fn test_demo_mode_lap_timing() {
         Ok(Ok(())) => println!("\n✅ TEST PASSED: Demo Mode Lap Timing"),
         Ok(Err(e)) => panic!("Test failed: {}", e),
         Err(_) => panic!("Test timed out after 300 seconds"),
+    }
+}
+
+/// Test: A player is in one session at a time. A second create leaves the
+/// first, which goes with nobody left in it, so one player cannot fill the
+/// server's sessions; joining the session one drives in already is refused
+/// and counts nobody twice.
+#[tokio::test]
+async fn test_one_session_per_player() {
+    let result = timeout(TEST_TIMEOUT, async {
+        let server = common::start_test_server().await;
+        let mut host = LobbyTestClient::connect("OneSession_Host", server.tcp_addr).await?;
+        let (_, lobby_state) = host.authenticate().await?;
+        let car_id = lobby_state.car_configs.first().ok_or("No cars")?.id;
+        let track_id = lobby_state.track_configs.first().ok_or("No tracks")?.id;
+        host.select_car(car_id).await?;
+
+        let first = host
+            .create_session(track_id, 4, SessionKind::Practice)
+            .await?;
+        let mut created = vec![first];
+        for _ in 0..5 {
+            host.send_message(&LobbyTestClient::create_message(
+                track_id,
+                4,
+                SessionKind::Practice,
+            ))
+            .await?;
+            created.push(host.await_joined().await?);
+        }
+        let last = *created.last().unwrap();
+        {
+            let state = server.state.read().await;
+            assert_eq!(state.sessions.len(), 1, "only the newest is left");
+            assert!(state.sessions.contains_key(&last));
+            assert_eq!(state.lobby.get_session_count().await, 1);
+        }
+
+        // Joining the session the host drives in already: refused, counted once.
+        host.send_message(&ClientMessage::JoinSession { session_id: last })
+            .await?;
+        let again = host.await_joined().await;
+        assert!(again.is_err(), "a second seat in one session: {again:?}");
+        let lobby = host.request_lobby_state().await?;
+        let listed = lobby
+            .available_sessions
+            .iter()
+            .find(|s| s.id == last)
+            .ok_or("the session is listed")?;
+        assert_eq!(listed.player_count, 1);
+
+        // Gone with its only player: nothing left behind.
+        host.disconnect().await?;
+        for _ in 0..50 {
+            if server.state.read().await.sessions.is_empty() {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        assert!(server.state.read().await.sessions.is_empty());
+        assert_eq!(server.state.read().await.lobby.get_session_count().await, 0);
+
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
+    .await;
+
+    match result {
+        Ok(Ok(())) => println!("\n✅ TEST PASSED: One Session Per Player"),
+        Ok(Err(e)) => panic!("Test failed: {}", e),
+        Err(_) => panic!("Test timed out"),
+    }
+}
+
+/// Test: A car the server does not have is refused on select, and a create
+/// with nothing selected goes no further.
+#[tokio::test]
+async fn test_unknown_car_is_refused() {
+    let result = timeout(TEST_TIMEOUT, async {
+        let server = common::start_test_server().await;
+        let mut client = LobbyTestClient::connect("UnknownCar", server.tcp_addr).await?;
+        let (_, lobby_state) = client.authenticate().await?;
+        let track_id = lobby_state.track_configs.first().ok_or("No tracks")?.id;
+
+        client
+            .send_message(&ClientMessage::SelectCar {
+                car_config_id: uuid::Uuid::new_v4(),
+                livery: 0,
+            })
+            .await?;
+        let mut code = None;
+        for _ in 0..50 {
+            match timeout(Duration::from_secs(5), client.receive_message()).await?? {
+                ServerMessage::Error { code: c, .. } => {
+                    code = Some(c);
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        assert_eq!(code, Some(404));
+
+        client
+            .send_message(&LobbyTestClient::create_message(
+                track_id,
+                4,
+                SessionKind::Practice,
+            ))
+            .await?;
+        assert!(client.await_joined().await.is_err());
+        assert!(server.state.read().await.sessions.is_empty());
+
+        client.disconnect().await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
+    .await;
+
+    match result {
+        Ok(Ok(())) => println!("\n✅ TEST PASSED: Unknown Car Refused"),
+        Ok(Err(e)) => panic!("Test failed: {}", e),
+        Err(_) => panic!("Test timed out"),
     }
 }
 

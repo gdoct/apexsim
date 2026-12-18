@@ -301,6 +301,50 @@ patch) and a slow leak on the rear right (the bulge).
 **Check:** `r2-tread-replay` again: a glazed patch, a heat tint and
 blisters readable on the tread faces, the bulge on the rear right.
 
+### 43. Server hardening left from the security audit
+
+What the fixes for the server security audit (SEC-01 to SEC-30) left open.
+Checked by the server's integration tests and a probe against a test server.
+
+- Driver keys: the proof message `"apexsim driver key v1:{challenge}:{driver_id}"`
+  does not name the server, so a hostile server can relay another server's
+  challenge; a v2 message naming the server is a wire and client change.
+  Keys stay trust-on-first-use (the first key claims an id for good; an id
+  without a key is a claim); the bind limits slow squatting, not stop it.
+- Disk growth (SEC-25): results and incident files are never deleted,
+  replays are unlimited by default (`keep_replays`, `keep_replays_mb` are 0),
+  orphaned `.recording_*` files stay.
+- Replays are written in place, not by rename; an event entry is saved
+  synchronously under the state write lock on each join.
+- Transport: the connection caps, the 10 s login deadline and the login
+  lockout are constants in `transport.rs`, not config keys; players behind
+  one NAT share the 32-connection limit and the lockout. A failed TLS
+  handshake is logged at `error` every time. A client whose queue is backed
+  up is dropped after about 128 critical frames in one burst: large critical
+  replies have no flow control. The login deadline has no integration test.
+- Dashboard: upload bodies are collected whole in memory (up to 256 MB a
+  request), not streamed to disk; the lockout is per address, so behind a
+  reverse proxy one bad client locks everyone out; a `drivers.json` write
+  still queued when the process exits may be lost.
+- Liveries are checked by their image headers only and served to other
+  clients byte for byte; many logins can still cycle the 64 MiB store.
+- `JoinAsSpectator` while driving in another session keeps that seat as a
+  connected driver whose connection is elsewhere.
+- Stream files: `StreamFile::open` reads a whole `.apxs` into memory with no
+  size cap; `MAX_FILE_INFLATED` (1 GiB) would stop `apexsim-replay` on a
+  replay many hours long: make the tools stream block by block.
+- Sidecar files (`TrackFiles::read_sidecars`) have no byte cap; decoding is
+  bounded by the grid limits.
+- Deploy: `HealthBind` defaults to `BindAddress`, so `/metrics` is public
+  with `/recordings`; split the replay routes from metrics. The rendered
+  `build/deploy/server.toml` with its tokens stays on the operator's machine
+  at the default file mode. `dtolnay/rust-toolchain` is pinned to a branch
+  commit Dependabot does not update: re-pin it by hand now and then.
+- An existing Docker `/data/server.toml` without
+  `auth.allow_insecure_network` is remade from the image's changed template
+  on the first start of the new image; its dashboard edits move to
+  `server.toml.bak`.
+
 ## P3: nice to have
 
 ### 11. Content tooling

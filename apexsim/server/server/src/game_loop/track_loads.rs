@@ -82,9 +82,18 @@ impl TrackLoads {
             return Some(event);
         };
         let ClientMessage::CreateSession {
-            track_config_id, ..
+            track_config_id,
+            session_kind,
+            ..
         } = msg.as_ref()
         else {
+            return Some(event);
+        };
+        // A create the handler refuses loads nothing: it goes straight on.
+        if session_kind.is_watch_only() {
+            return Some(event);
+        }
+        let Some(conn_info) = ctx.connection(connection_id).await else {
             return Some(event);
         };
 
@@ -96,6 +105,9 @@ impl TrackLoads {
             let Some(catalog) = state.track_configs.get(track_config_id) else {
                 return Some(event);
             };
+            if !would_create(&state, conn_info.player_id, *track_config_id).await {
+                return Some(event);
+            }
             (state.track_content.clone(), catalog.clone())
         };
         debug!(
@@ -115,4 +127,23 @@ impl TrackLoads {
         });
         None
     }
+}
+
+/// Whether a `CreateSession` from `player_id` on `track_id` passes the
+/// handler's own checks (`dispatch::handle_create_session`), so the track
+/// is worth loading: the player has a car, neither is switched off, and
+/// the server has room, counting the session the player would leave.
+async fn would_create(
+    state: &crate::server::ServerState,
+    player_id: crate::data::PlayerId,
+    track_id: crate::data::TrackConfigId,
+) -> bool {
+    let Some(car_id) = state.lobby.get_player_car(player_id).await else {
+        return false;
+    };
+    if state.disabled_content.contains(&track_id) || state.disabled_content.contains(&car_id) {
+        return false;
+    }
+    let leaving = usize::from(state.lobby.get_player_session(player_id).await.is_some());
+    state.sessions.len() < state.config.server.max_sessions as usize + leaving
 }

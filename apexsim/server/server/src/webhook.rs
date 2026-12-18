@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::Uri;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,9 @@ pub enum WebhookFormat {
 /// The longest a post may take, connect to response.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The most of an endpoint's reply that is read (and dropped).
+const MAX_REPLY_BYTES: usize = 64 * 1024;
+
 /// Discord caps a message's content at 2000 characters.
 const DISCORD_MAX_CHARS: usize = 2000;
 
@@ -41,8 +44,14 @@ const DISCORD_MAX_CHARS: usize = 2000;
 pub fn body(result: &RaceResult, format: WebhookFormat) -> String {
     match format {
         WebhookFormat::Json => serde_json::to_string(result).unwrap_or_default(),
+        // No mention in the message pings anyone: a name is a player's own
+        // text, and `@everyone` in one must stay text.
         WebhookFormat::Discord => {
-            serde_json::json!({ "content": discord_message(result) }).to_string()
+            let body = serde_json::json!({
+                "content": discord_message(result),
+                "allowed_mentions": { "parse": [] },
+            });
+            body.to_string()
         }
     }
 }
@@ -57,6 +66,26 @@ fn race_time(ms: u32) -> String {
     }
 }
 
+/// The characters Discord reads as markdown.
+const DISCORD_MARKDOWN: &str = "\\*_~`|[]()<>#";
+
+/// Free text as Discord shows it literally: its markdown characters
+/// escaped and control characters (a line break in a name) made spaces.
+fn discord_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.push(' ');
+            continue;
+        }
+        if DISCORD_MARKDOWN.contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// The classification as a Discord message: a heading, then a line a car,
 /// cut to Discord's length with the cars left out counted.
 pub fn discord_message(result: &RaceResult) -> String {
@@ -65,7 +94,7 @@ pub fn discord_message(result: &RaceResult) -> String {
         (Some(laps), None) => format!("{laps} laps"),
         _ => String::new(),
     };
-    let mut out = format!("**Race result: {}**", result.track_name);
+    let mut out = format!("**Race result: {}**", discord_text(&result.track_name));
     if !distance.is_empty() {
         out.push_str(&format!(" ({distance})"));
     }
@@ -88,7 +117,7 @@ pub fn discord_message(result: &RaceResult) -> String {
             ("finished", Some(t), None) => race_time(t),
             (status, ..) => status.to_uppercase(),
         };
-        let mut line = format!("{}. {} {}", car.position, car.name, gap);
+        let mut line = format!("{}. {} {}", car.position, discord_text(&car.name), gap);
         if let Some(best) = car.best_lap_ms {
             line.push_str(&format!(" (best {})", race_time(best)));
         }
@@ -97,7 +126,8 @@ pub fn discord_message(result: &RaceResult) -> String {
         }
         // A multi-class race: the car's place in its class.
         if multi_class && !car.class.is_empty() {
-            line.push_str(&format!(" [{} P{}]", car.class, car.class_position));
+            let class = discord_text(&car.class);
+            line.push_str(&format!(" [{} P{}]", class, car.class_position));
         }
         line.push('\n');
         let more = format!("... and {} more\n", result.cars.len() - i);
@@ -181,8 +211,11 @@ where
         .await
         .map_err(|e| format!("http: {e}"))?;
     let status = response.status().as_u16();
-    // Drain the body so the connection closes cleanly.
-    let _ = response.into_body().collect().await;
+    // Drain the body so the connection closes cleanly, but no more of it
+    // than a reply needs: the endpoint is not ours.
+    let _ = Limited::new(response.into_body(), MAX_REPLY_BYTES)
+        .collect()
+        .await;
     Ok(status)
 }
 
@@ -239,6 +272,18 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_str(&body(&r, WebhookFormat::Discord)).unwrap();
         assert_eq!(body["content"], msg);
+    }
+
+    /// A name is shown as typed: it pings no one and formats nothing.
+    #[test]
+    fn a_name_in_a_discord_message_is_only_text() {
+        let r = result(vec![car(1, "@everyone **big**\n# x", "finished")]);
+        let body: serde_json::Value =
+            serde_json::from_str(&body(&r, WebhookFormat::Discord)).unwrap();
+        assert_eq!(body["allowed_mentions"]["parse"], serde_json::json!([]));
+        let msg = body["content"].as_str().unwrap();
+        assert!(msg.contains("1. @everyone \\*\\*big\\*\\* \\# x "), "{msg}");
+        assert_eq!(msg.lines().count(), 2, "the line break is gone: {msg}");
     }
 
     #[test]

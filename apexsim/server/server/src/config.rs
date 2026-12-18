@@ -9,6 +9,34 @@ use tracing::{error, info};
 /// What `[admin] restart` may be (`AdminSettings::restart`).
 pub const RESTART_MODES: &[&str] = &["respawn", "exit", "off"];
 
+/// The keys a config saved on the dashboard may not change (`admin::api`):
+/// the folders and files the server reads and writes, the address results
+/// are posted to, and the switch that lets an open server face a network.
+/// Each is edited in the file on the server's own disk.
+pub const FILE_ONLY_KEYS: &[&str] = &[
+    "auth.allow_insecure_network",
+    "content.root",
+    "content.cars_dir",
+    "content.tracks_dir",
+    "logging.file_dir",
+    "records.dir",
+    "records.replay_dir",
+    "records.webhook_url",
+    "showcase.dir",
+    "showcase.list",
+    "network.tls_cert_path",
+    "network.tls_key_path",
+    "admin.tls_cert_path",
+    "admin.tls_key_path",
+    "admin.bans_file",
+    "admin.content_file",
+    "admin.schedule_file",
+];
+
+/// The shortest `[admin] token` the dashboard starts with: a shorter one
+/// is guessed, lockout or not.
+pub const MIN_ADMIN_TOKEN_CHARS: usize = 16;
+
 pub const LIVE_KEYS: &[&str] = &[
     "server.max_sessions",
     "server.session_timeout_seconds",
@@ -61,9 +89,14 @@ pub struct AdminSettings {
     /// self-signed certificate made at startup (browsers warn about it).
     pub tls_cert_path: String,
     pub tls_key_path: String,
-    /// The access token the login asks for. Empty: a random one is made at
-    /// startup and printed once in the log.
+    /// The access token the login asks for, at least
+    /// [`MIN_ADMIN_TOKEN_CHARS`] long. Empty: a random one is made at startup
+    /// and printed once on the console (not in the log).
     pub token: String,
+    /// Host names the dashboard answers to besides `localhost`, literal
+    /// addresses and this machine's own name: a request whose `Host` is
+    /// none of them is refused (DNS rebinding).
+    pub host_names: Vec<String>,
     /// Answer every plain HTTP request except the login page's own assets
     /// with a redirect to the HTTPS listener.
     pub redirect_http_to_https: bool,
@@ -76,8 +109,8 @@ pub struct AdminSettings {
     /// Log lines kept for the Logs view.
     pub log_buffer_lines: usize,
     /// What the dashboard's RESTART SERVER does (`admin::api::server_restart`):
-    /// `"respawn"` starts a copy of this process with the same command line,
-    /// which waits for the game ports to come free, and stops this one;
+    /// `"respawn"` shuts this process down, then starts a copy of it with
+    /// the same command line, which waits for the game ports to come free;
     /// `"exit"` stops this one and leaves starting it again to whatever
     /// supervises it (Docker's `restart: unless-stopped`, systemd); `"off"`
     /// refuses.
@@ -93,6 +126,7 @@ impl Default for AdminSettings {
             tls_cert_path: String::new(),
             tls_key_path: String::new(),
             token: String::new(),
+            host_names: Vec::new(),
             redirect_http_to_https: false,
             bans_file: "./records/bans.json".to_string(),
             content_file: "./records/content.json".to_string(),
@@ -244,6 +278,12 @@ pub struct AuthSettings {
     /// Shared-secret tokens accepted in `Token` mode.
     #[serde(default)]
     pub tokens: Vec<String>,
+    /// Let the game ports listen on a non-loopback address with `mode =
+    /// "dev"` or without `network.require_tls`: anyone who reaches them
+    /// joins, and tokens and the UDP key cross the network in the clear.
+    /// Meant for a LAN; without it such a config is refused at startup.
+    #[serde(default)]
+    pub allow_insecure_network: bool,
 }
 
 impl Default for AuthSettings {
@@ -251,6 +291,7 @@ impl Default for AuthSettings {
         Self {
             mode: AuthMode::Dev,
             tokens: Vec::new(),
+            allow_insecure_network: false,
         }
     }
 }
@@ -288,6 +329,15 @@ pub struct NetworkSettings {
 
 fn default_telemetry_divisor() -> u16 {
     7
+}
+
+/// Whether a bind address listens on loopback only. One that does not parse
+/// counts as loopback here: `validate` reports it on its own.
+fn is_loopback_bind(bind: &str) -> bool {
+    match bind.parse::<std::net::SocketAddr>() {
+        Ok(addr) => addr.ip().is_loopback(),
+        Err(_) => true,
+    }
 }
 
 /// The content root a server finds its cars and tracks under when the config
@@ -448,7 +498,12 @@ impl ServerConfig {
     pub fn apply_env_overrides(&mut self) {
         fn env_string(key: &str, target: &mut String) {
             if let Ok(v) = std::env::var(key) {
-                info!("Config override from env: {}={}", key, v);
+                // A secret's value never reaches a log.
+                if key.contains("TOKEN") {
+                    info!("Config override from env: {} (set)", key);
+                } else {
+                    info!("Config override from env: {}={}", key, v);
+                }
                 *target = v;
             }
         }
@@ -526,6 +581,18 @@ impl ServerConfig {
         env_port("APEXSIM_ADMIN_HTTP_PORT", &mut self.admin.http_bind);
         env_port("APEXSIM_ADMIN_HTTPS_PORT", &mut self.admin.https_bind);
         env_string("APEXSIM_ADMIN_TOKEN", &mut self.admin.token);
+        if let Ok(v) = std::env::var("APEXSIM_ADMIN_HOST_NAMES") {
+            info!("Config override from env: APEXSIM_ADMIN_HOST_NAMES={}", v);
+            self.admin.host_names = v
+                .split(',')
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .collect();
+        }
+        env_parse(
+            "APEXSIM_AUTH_ALLOW_INSECURE_NETWORK",
+            &mut self.auth.allow_insecure_network,
+        );
     }
 
     /// Sanity-check the configuration. Returns all problems found.
@@ -568,6 +635,41 @@ impl ServerConfig {
         self.debug = saved.debug.clone();
     }
 
+    /// A game port open to other machines while anyone may join or tokens
+    /// cross in the clear, without `auth.allow_insecure_network`.
+    fn insecure_network_problems(&self) -> Vec<String> {
+        if self.auth.allow_insecure_network {
+            return Vec::new();
+        }
+        let exposed: Vec<&str> = [&self.network.tcp_bind, &self.network.udp_bind]
+            .into_iter()
+            .map(String::as_str)
+            .filter(|bind| !is_loopback_bind(bind))
+            .collect();
+        if exposed.is_empty() {
+            return Vec::new();
+        }
+        let exposed = exposed.join(" and ");
+        let opt_in = "or set auth.allow_insecure_network = true \
+                      (APEXSIM_AUTH_ALLOW_INSECURE_NETWORK) for a trusted LAN";
+        let mut problems = Vec::new();
+        if self.auth.mode == AuthMode::Dev {
+            problems.push(format!(
+                "auth.mode = \"dev\" lets anyone join, and the game ports ({exposed}) are \
+                 reachable from other machines: use auth.mode = \"token\", bind them to \
+                 127.0.0.1, {opt_in}"
+            ));
+        }
+        if !self.network.require_tls {
+            problems.push(format!(
+                "network.require_tls = false sends tokens and the UDP key in the clear on the \
+                 game ports ({exposed}): set require_tls = true with a certificate, bind them \
+                 to 127.0.0.1, {opt_in}"
+            ));
+        }
+        problems
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let mut errors = Vec::new();
 
@@ -606,6 +708,13 @@ impl ServerConfig {
                 errors.push(
                     "admin.tls_cert_path and admin.tls_key_path must be set together".to_string(),
                 );
+            }
+            let token = self.admin.token.trim();
+            if !token.is_empty() && token.chars().count() < MIN_ADMIN_TOKEN_CHARS {
+                errors.push(format!(
+                    "admin.token must be empty or at least {} characters long",
+                    MIN_ADMIN_TOKEN_CHARS
+                ));
             }
             if !RESTART_MODES.contains(&self.admin.restart.as_str()) {
                 errors.push(format!(
@@ -646,6 +755,7 @@ impl ServerConfig {
                     .to_string(),
             );
         }
+        errors.extend(self.insecure_network_problems());
         if self.auth.mode == AuthMode::Token && self.auth.tokens.is_empty() {
             errors.push(
                 "auth.mode = \"token\" requires at least one entry in auth.tokens".to_string(),
@@ -749,6 +859,51 @@ mod tests {
         config.auth.mode = AuthMode::Token;
         config.auth.tokens.clear();
         assert!(config.validate().unwrap_err().contains("auth.tokens"));
+    }
+
+    /// Dev auth or plaintext on a game port other machines reach is refused
+    /// unless the config says it means it; loopback is always fine.
+    #[test]
+    fn an_open_server_on_the_network_needs_the_opt_in() {
+        let mut config = valid_test_config();
+        config.network.require_tls = false;
+        assert!(
+            config.validate().is_ok(),
+            "loopback: dev and plaintext are fine"
+        );
+
+        config.network.tcp_bind = "0.0.0.0:4938".to_string();
+        let refused = config.validate().unwrap_err();
+        assert!(refused.contains("auth.mode = \"dev\""), "{refused}");
+        assert!(refused.contains("require_tls"), "{refused}");
+        assert!(refused.contains("allow_insecure_network"), "{refused}");
+
+        config.auth.mode = AuthMode::Token;
+        config.auth.tokens = vec!["secret".to_string()];
+        let refused = config.validate().unwrap_err();
+        assert!(!refused.contains("auth.mode"), "{refused}");
+        assert!(refused.contains("require_tls"), "{refused}");
+
+        config.auth.allow_insecure_network = true;
+        assert!(config.validate().is_ok());
+
+        // A server.toml from before the key loads without it.
+        let written = toml::to_string(&valid_test_config()).unwrap();
+        assert!(written.contains("allow_insecure_network = false\n"));
+        let without = written.replace("allow_insecure_network = false\n", "");
+        let old: ServerConfig = toml::from_str(&without).unwrap();
+        assert!(!old.auth.allow_insecure_network);
+    }
+
+    #[test]
+    fn a_short_admin_token_is_refused() {
+        let mut config = valid_test_config();
+        config.admin.token = "short".to_string();
+        assert!(config.validate().unwrap_err().contains("admin.token"));
+        config.admin.token = "0123456789abcdef".to_string();
+        assert!(config.validate().is_ok());
+        config.admin.token = String::new();
+        assert!(config.validate().is_ok(), "empty: one is made at startup");
     }
 
     #[test]

@@ -30,20 +30,35 @@ pub struct BanList {
 }
 
 impl BanList {
-    /// Load `path` (a missing file is an empty list; a corrupt one is logged
-    /// and treated as empty, like the records file) and keep writing there.
-    pub fn open(&self, path: impl Into<PathBuf>) {
+    /// Load `path` (a missing file is an empty list) and keep writing
+    /// there. A file that is there but cannot be read or parsed is an error,
+    /// and the list keeps no path: a ban list that silently loaded as "no
+    /// bans" would let everyone in, and the next ban would overwrite the
+    /// operator's file. The dashboard refuses to start on it.
+    pub fn open(&self, path: impl Into<PathBuf>) -> Result<(), String> {
         let path = path.into();
         let entries = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                warn!("Ignoring unreadable ban list {}: {}", path.display(), e);
-                Vec::new()
-            }),
-            Err(_) => Vec::new(),
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    return Err(format!(
+                        "the ban list {} is not readable ({e}): fix or remove it",
+                        path.display()
+                    ));
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                return Err(format!(
+                    "the ban list {} cannot be read ({e})",
+                    path.display()
+                ));
+            }
         };
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         inner.entries = entries;
         inner.path = Some(path);
+        Ok(())
     }
 
     pub fn entries(&self) -> Vec<BanEntry> {
@@ -90,14 +105,12 @@ impl BanList {
         removed
     }
 
+    /// Write beside and rename, so a crash never leaves half a list.
     fn save(inner: &Inner) {
         let Some(path) = &inner.path else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         match serde_json::to_string_pretty(&inner.entries) {
             Ok(text) => {
-                if let Err(e) = std::fs::write(path, text) {
+                if let Err(e) = super::write_atomic(path, text.as_bytes(), false) {
                     warn!("Could not write ban list {}: {}", path.display(), e);
                 }
             }
@@ -143,15 +156,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bans.json");
         let bans = BanList::default();
-        bans.open(&path);
+        bans.open(&path).unwrap();
         bans.add(entry("a", "1.1.1.1"));
         let again = BanList::default();
-        again.open(&path);
+        again.open(&path).unwrap();
         assert_eq!(again.entries().len(), 1);
         assert!(again.remove("a", "1.1.1.1"));
         assert!(!again.remove("a", "1.1.1.1"));
         let third = BanList::default();
-        third.open(&path);
+        third.open(&path).unwrap();
         assert!(third.entries().is_empty());
+    }
+
+    /// A ban list that does not parse is not "no bans": opening it fails,
+    /// and nothing is written over it.
+    #[test]
+    fn a_corrupt_list_is_an_error_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bans.json");
+        std::fs::write(&path, "[{\"name\": \"a\"").unwrap();
+        let bans = BanList::default();
+        assert!(bans.open(&path).is_err());
+        bans.add(entry("b", "2.2.2.2"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[{\"name\": \"a\"",
+            "the operator's file is left as it was"
+        );
     }
 }

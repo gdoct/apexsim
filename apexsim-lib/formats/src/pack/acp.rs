@@ -122,18 +122,17 @@ impl Acp {
         zip::ZipArchive::new(file).map_err(|e| fail(&e))
     }
 
-    /// A file's bytes, read out of the pack if it was left there.
+    /// A file's bytes, read out of the pack if it was left there: no more
+    /// than the size [`read`] saw.
     pub fn bytes<'a>(&self, payload: &'a Payload) -> Result<std::borrow::Cow<'a, [u8]>, AcpError> {
-        use std::io::Read;
         match payload {
             Payload::Bytes(b) => Ok(std::borrow::Cow::Borrowed(b)),
             Payload::InPack { index, size } => {
                 let mut zip = self.open()?;
-                let mut entry = zip.by_index(*index).map_err(|e| AcpError(e.to_string()))?;
-                let mut out = Vec::with_capacity((*size).min(1 << 30) as usize);
-                entry
-                    .read_to_end(&mut out)
-                    .map_err(|e| AcpError(e.to_string()))?;
+                let entry = zip.by_index(*index).map_err(|e| AcpError(e.to_string()))?;
+                let out = super::read_limited(entry, *size)
+                    .map_err(|e| AcpError(e.to_string()))?
+                    .ok_or_else(|| AcpError(format!("entry {index} unpacks past its size")))?;
                 Ok(std::borrow::Cow::Owned(out))
             }
         }
@@ -148,11 +147,20 @@ impl Acp {
         }
         match payload {
             Payload::Bytes(b) => std::fs::write(to, b).map_err(|e| fail(&e)),
-            Payload::InPack { index, .. } => {
+            Payload::InPack { index, size } => {
+                use std::io::Read;
                 let mut zip = self.open()?;
-                let mut entry = zip.by_index(*index).map_err(|e| fail(&e))?;
+                let entry = zip.by_index(*index).map_err(|e| fail(&e))?;
                 let mut out = std::fs::File::create(to).map_err(|e| fail(&e))?;
-                std::io::copy(&mut entry, &mut out).map_err(|e| fail(&e))?;
+                // No more than the size `read` saw: a zip that says less
+                // than it holds does not fill the disk.
+                let copied = std::io::copy(&mut entry.take(size.saturating_add(1)), &mut out)
+                    .map_err(|e| fail(&e))?;
+                if copied > *size {
+                    drop(out);
+                    let _ = std::fs::remove_file(to);
+                    return Err(fail(&"unpacks past its size"));
+                }
                 Ok(())
             }
         }
@@ -408,7 +416,6 @@ pub fn classify(entries: Vec<(String, Payload)>, pack_stem: &str) -> Result<Acp,
 /// Read and sort a loose pack.
 #[cfg(feature = "archive")]
 pub fn read(path: &std::path::Path) -> Result<Acp, AcpError> {
-    use std::io::Read;
     let fail = |e: &dyn std::fmt::Display| AcpError(format!("{}: {e}", path.display()));
     let file = std::fs::File::open(path).map_err(|e| fail(&e))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| fail(&e))?;
@@ -420,12 +427,17 @@ pub fn read(path: &std::path::Path) -> Result<Acp, AcpError> {
         }
         let name = entry.name().to_string();
         let size = entry.size();
+        if size > super::MAX_ENTRY_BYTES {
+            return Err(fail(&format!("{name}: larger than a pack's file may be")));
+        }
         if size > KEEP_IN_MEMORY {
             entries.push((name, Payload::InPack { index: i, size }));
             continue;
         }
-        let mut bytes = Vec::with_capacity(size as usize);
-        entry.read_to_end(&mut bytes).map_err(|e| fail(&e))?;
+        // The zip's word for the size is not trusted: no more is read.
+        let bytes = super::read_limited(&mut entry, size)
+            .map_err(|e| fail(&e))?
+            .ok_or_else(|| fail(&format!("{name}: unpacks past its size")))?;
         entries.push((name, Payload::Bytes(bytes)));
     }
     let stem = path

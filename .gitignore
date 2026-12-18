@@ -283,3 +283,10 @@ apexsim/out/verify_*_console.txt
 /apexsim/replays/
 scratch-target/
 scratch/
+# Secrets: environment files (docker compose reads .env), TLS certificates
+# and private keys. The deploy script's certs live outside the repository.
+.env
+.env.*
+!.env.example
+*.pem
+*.key

@@ -1061,9 +1061,30 @@ async fn config_put(ctx: &AdminContext, body: &Bytes) -> Resp {
     }
 
     let previous = std::fs::read_to_string(path).unwrap_or_default();
+    // The folders, files and addresses the server reads and writes stay as
+    // the file on disk has them: the token is not a key to the host.
+    let old: Option<crate::config::ServerConfig> = toml::from_str(&previous).ok();
+    let against_disk = match &old {
+        Some(old) => old.changed_keys(&parsed),
+        None => ctx.state.read().await.config.changed_keys(&parsed),
+    };
+    let file_only: Vec<String> = against_disk
+        .into_iter()
+        .filter(|k| crate::config::FILE_ONLY_KEYS.contains(&k.as_str()))
+        .collect();
+    if !file_only.is_empty() {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &format!(
+                "{} can only be changed in the file on the server's disk",
+                file_only.join(", ")
+            ),
+        );
+    }
     let changed = changed_sections(&previous, &table);
     if !previous.is_empty() {
-        if let Err(e) = std::fs::write(backup_path(path), &previous) {
+        // The file holds tokens: the owner's alone, the backup too.
+        if let Err(e) = super::write_atomic(&backup_path(path), previous.as_bytes(), true) {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("cannot write the backup: {}", e),
@@ -1071,10 +1092,7 @@ async fn config_put(ctx: &AdminContext, body: &Bytes) -> Resp {
         }
     }
     // Write beside and rename, so a crash never leaves half a config.
-    let tmp = path.with_extension("toml.tmp");
-    let written = std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, path));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = super::write_atomic(path, text.as_bytes(), true) {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("cannot write {}: {}", path.display(), e),
@@ -1082,7 +1100,6 @@ async fn config_put(ctx: &AdminContext, body: &Bytes) -> Resp {
     }
     // What the save changed, key by key, against the file as it was; the
     // live ones go into force now, the rest wait for a restart.
-    let old: Option<crate::config::ServerConfig> = toml::from_str(&previous).ok();
     let keys = old.map_or_else(Vec::new, |old| old.changed_keys(&parsed));
     let (mut applied, mut restart): (Vec<String>, Vec<String>) = keys
         .into_iter()

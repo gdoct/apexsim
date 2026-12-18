@@ -212,12 +212,16 @@ pub(super) fn unpack(payload: &[u8]) -> Result<Vec<Vec<u8>>, StreamError> {
     let records = c.u32()? as usize;
     let frames = c.u32()? as usize;
     let rows = c.u32()? as usize;
-    // Every count costs at least a byte of the payload: a corrupt one fails
-    // on the bytes, not on an allocation.
-    if records > payload.len() || frames > records || rows > payload.len() {
+    // Every record costs at least a byte of the payload and every row
+    // [`ROW_SIZE`] bytes: a corrupt count fails on the bytes, not on an
+    // allocation.
+    if records > payload.len() || frames > records || rows > payload.len() / ROW_SIZE {
         return malformed("column block counts past its size");
     }
     let kinds = c.take(records)?;
+    if kinds.iter().any(|k| *k > 1) {
+        return malformed("column block record kind");
+    }
     if kinds.iter().filter(|k| **k == 1).count() != frames {
         return malformed("column block frame count");
     }
@@ -275,7 +279,7 @@ pub(super) fn unpack(payload: &[u8]) -> Result<Vec<Vec<u8>>, StreamError> {
     }
 
     let mut others = split_framed(c.0)?.into_iter();
-    let mut bodies = Vec::with_capacity(records);
+    let mut bodies = Vec::with_capacity(records.min(1 << 16));
     let mut frame = 0;
     let mut row = 0;
     for &kind in kinds {
@@ -320,6 +324,29 @@ pub(super) fn unpack(payload: &[u8]) -> Result<Vec<Vec<u8>>, StreamError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A payload's counts are checked against its bytes: a record kind
+    /// other than 0 or 1 (a frame the count left out) and more rows than
+    /// the bytes could hold are refused, not an index past the frames or a
+    /// row buffer of gigabytes.
+    #[test]
+    fn a_hostile_payload_is_refused() {
+        let payload = |records: u32, frames: u32, rows: u32, rest: &[u8]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&records.to_le_bytes());
+            p.extend_from_slice(&frames.to_le_bytes());
+            p.extend_from_slice(&rows.to_le_bytes());
+            p.extend_from_slice(rest);
+            p
+        };
+        assert!(unpack(&payload(1, 0, 0, &[2])).is_err());
+        assert!(unpack(&payload(0, 0, 64, &[0; 64])).is_err());
+        assert!(unpack(&payload(u32::MAX, 0, 0, &[])).is_err());
+        assert_eq!(
+            unpack(&payload(0, 0, 0, &[])).unwrap(),
+            Vec::<Vec<u8>>::new()
+        );
+    }
 
     #[test]
     fn zigzag_round_trips_at_every_width() {

@@ -17,6 +17,8 @@
 
 use std::path::{Path, PathBuf};
 
+use apexsim_formats::MAX_COORD_M;
+
 /// The sidecar's types, from the formats crate
 /// (`apexsim-lib/formats/src/walls.rs`): one solid face per segment in the
 /// ground plane, track frame (metres, +Y left), with the ground height at
@@ -88,6 +90,13 @@ fn is_finite(s: &WallSegment) -> bool {
         .all(|v| v.is_finite())
 }
 
+/// Every value of the segment within [`MAX_COORD_M`] of the origin.
+fn is_in_world(s: &WallSegment) -> bool {
+    [s.x0, s.y0, s.x1, s.y1, s.z, s.height_m]
+        .iter()
+        .all(|v| v.abs() <= MAX_COORD_M)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum WallLoadError {
     #[error("io error: {0}")]
@@ -103,6 +112,12 @@ pub enum WallLoadError {
 const CELL_M: f32 = 16.0;
 /// A segment thinner than this is a point and is dropped.
 const MIN_LENGTH_M: f32 = 0.01;
+/// The most grid cells a sidecar may span: about 65 km square at
+/// [`CELL_M`]; the largest real circuit needs about 150 000.
+const MAX_CELLS: usize = 1 << 24;
+/// The most (segment, cell) entries the grid may hold; real walls touch
+/// one to a few cells each.
+const MAX_ENTRIES: u64 = 1 << 26;
 
 /// The walls of a track with a grid over them.
 #[derive(Debug, Clone)]
@@ -145,11 +160,25 @@ impl Walls {
                 bad
             )));
         }
-        Ok(Self::from_segments(file.segments))
+        if let Some(bad) = file.segments.iter().find(|s| !is_in_world(s)) {
+            return Err(WallLoadError::Invalid(format!(
+                "segment {bad:?} lies more than {MAX_COORD_M} m from the origin"
+            )));
+        }
+        Self::build(file.segments)
     }
 
     /// Build the index over `segments`; degenerate ones are dropped.
+    ///
+    /// # Panics
+    ///
+    /// If the segments need a grid past `MAX_CELLS` or `MAX_ENTRIES`;
+    /// a file goes through [`Self::from_file`], which refuses those.
     pub fn from_segments(segments: Vec<WallSegment>) -> Self {
+        Self::build(segments).expect("walls built in code fit the grid")
+    }
+
+    fn build(segments: Vec<WallSegment>) -> Result<Self, WallLoadError> {
         let segments: Vec<WallSegment> = segments
             .into_iter()
             .filter(|s| is_finite(s) && s.length() >= MIN_LENGTH_M && s.height_m > 0.0)
@@ -168,18 +197,23 @@ impl Walls {
             max_y = max_y.max(s.y0).max(s.y1);
         }
         if segments.is_empty() {
-            return Self {
+            return Ok(Self {
                 segments,
                 origin: (0.0, 0.0),
                 cols: 0,
                 rows: 0,
                 starts: vec![0],
                 entries: Vec::new(),
-            };
+            });
         }
         let origin = (min_x - 1.0, min_y - 1.0);
         let cols = ((max_x + 1.0 - origin.0) / CELL_M).ceil().max(1.0) as usize;
         let rows = ((max_y + 1.0 - origin.1) / CELL_M).ceil().max(1.0) as usize;
+        if cols.checked_mul(rows).is_none_or(|cells| cells > MAX_CELLS) {
+            return Err(WallLoadError::Invalid(format!(
+                "walls span {cols}x{rows} cells, more than {MAX_CELLS}"
+            )));
+        }
 
         // Two passes: count per cell, then fill — a segment lands in every
         // cell its (slightly padded) bounding box touches.
@@ -195,6 +229,18 @@ impl Walls {
             let r1 = ((s.y0.max(s.y1) + pad - origin.1) / CELL_M).floor() as usize;
             (c0, c1.min(cols - 1), r0, r1.min(rows - 1))
         };
+        let total: u64 = segments
+            .iter()
+            .map(|s| {
+                let (c0, c1, r0, r1) = cell_range(s);
+                (c1 + 1).saturating_sub(c0) as u64 * (r1 + 1).saturating_sub(r0) as u64
+            })
+            .sum();
+        if total > MAX_ENTRIES {
+            return Err(WallLoadError::Invalid(format!(
+                "walls fill {total} grid entries, more than {MAX_ENTRIES}"
+            )));
+        }
         let mut counts = vec![0u32; cols * rows];
         for s in &segments {
             let (c0, c1, r0, r1) = cell_range(s);
@@ -224,14 +270,14 @@ impl Walls {
             }
         }
 
-        Self {
+        Ok(Self {
             segments,
             origin,
             cols,
             rows,
             starts,
             entries,
-        }
+        })
     }
 
     pub fn segments(&self) -> &[WallSegment] {
@@ -350,6 +396,28 @@ mod tests {
         let mut out = Vec::new();
         empty.candidates(0.0, 0.0, 5.0, &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_segment_far_outside_the_world_is_refused() {
+        // One wall to x = 1e12 would ask for a grid of hundreds of GB.
+        let far = Walls::from_file(WallFile {
+            version: 1,
+            segments: vec![seg(0.0, 0.0, 1.0e12, 0.0)],
+        });
+        assert!(matches!(far, Err(WallLoadError::Invalid(_))));
+        // Within the world but spanning too many cells: refused as well.
+        let wide = Walls::from_file(WallFile {
+            version: 1,
+            segments: vec![seg(-90_000.0, -90_000.0, 90_000.0, 90_000.0)],
+        });
+        assert!(matches!(wide, Err(WallLoadError::Invalid(_))));
+        // A circuit-sized set of walls loads.
+        assert!(Walls::from_file(WallFile {
+            version: 1,
+            segments: vec![seg(-2_000.0, -1_000.0, 4_500.0, 5_500.0)],
+        })
+        .is_ok());
     }
 
     #[test]

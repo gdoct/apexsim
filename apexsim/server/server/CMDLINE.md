@@ -140,7 +140,9 @@ A web page for operators, on the same machine by default
 | `APEXSIM_ADMIN_HTTP_PORT` | port of `http_bind` | |
 | `APEXSIM_ADMIN_HTTPS_BIND` | `[admin] https_bind`; empty switches HTTPS off | `127.0.0.1:4942` |
 | `APEXSIM_ADMIN_HTTPS_PORT` | port of `https_bind` | |
-| `APEXSIM_ADMIN_TOKEN` | `[admin] token`; empty makes a random one, printed once in the log | |
+| `APEXSIM_ADMIN_TOKEN` | `[admin] token`, at least 16 characters; empty makes a random one, printed once on the console (stderr), not in the log | |
+| `APEXSIM_ADMIN_HOST_NAMES` | `[admin] host_names`, comma separated | (empty) |
+| `APEXSIM_AUTH_ALLOW_INSECURE_NETWORK` | `[auth] allow_insecure_network` (`true`/`false`) | `false` |
 
 ### Debug
 

@@ -37,6 +37,6 @@ impl GroundHeightfield {
 
     /// Height at sample `(col, row)`, metres.
     pub fn height_m(&self, col: u32, row: u32) -> f32 {
-        self.heights_cm[(row * self.cols + col) as usize] as f32 / 100.0
+        self.heights_cm[row as usize * self.cols as usize + col as usize] as f32 / 100.0
     }
 }

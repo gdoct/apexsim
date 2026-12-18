@@ -18,6 +18,14 @@ use std::path::Path;
 /// [`GroundQuery`].
 pub use apexsim_formats::ground::{GroundHeightfield, GROUND_SIDECAR_VERSION};
 
+use apexsim_formats::MAX_COORD_M;
+
+/// The most columns or rows a heightfield may have: 262 km at the 4 m the
+/// exporter samples at (the largest real circuit needs about 1 600), and
+/// far below 2^24, past which [`GroundQuery::sample`]'s `f32` cell maths
+/// would round past the last sample.
+const MAX_SIDE: u32 = 1 << 16;
+
 #[derive(Debug, thiserror::Error)]
 pub enum GroundLoadError {
     #[error("io error: {0}")]
@@ -69,10 +77,23 @@ impl GroundQuery for GroundHeightfield {
         if self.cols < 2 || self.rows < 2 {
             return Err(GroundLoadError::Invalid("grid smaller than 2x2".into()));
         }
+        if self.cols > MAX_SIDE || self.rows > MAX_SIDE {
+            return Err(GroundLoadError::Invalid(format!(
+                "a {}x{} grid is past {MAX_SIDE} samples a side",
+                self.cols, self.rows
+            )));
+        }
         if !(self.cell_m.is_finite() && self.cell_m > 0.0) {
             return Err(GroundLoadError::Invalid(
                 "cell size must be positive".into(),
             ));
+        }
+        let in_world = |v: f32| v.abs() <= MAX_COORD_M;
+        if !(in_world(self.origin_x) && in_world(self.origin_y)) {
+            return Err(GroundLoadError::Invalid(format!(
+                "origin ({}, {}) is not within {MAX_COORD_M} m",
+                self.origin_x, self.origin_y
+            )));
         }
         let expected = self.cols as usize * self.rows as usize;
         if self.heights_cm.len() != expected {
@@ -144,6 +165,21 @@ mod tests {
         let mut f = field();
         f.heights_cm.pop();
         assert!(f.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_grids_too_wide_and_origins_far_away() {
+        // 2^24 + 1 columns would round past the last sample in `sample`.
+        let mut f = field();
+        f.cols = (1 << 24) + 1;
+        assert!(f.validate().is_err());
+        let mut f = field();
+        f.origin_x = 1.0e12;
+        assert!(f.validate().is_err());
+        let mut f = field();
+        f.origin_y = f32::NAN;
+        assert!(f.validate().is_err());
+        assert!(field().validate().is_ok());
     }
 
     #[test]
