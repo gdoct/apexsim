@@ -3390,14 +3390,14 @@ fn span_progress(path: &CenterlinePath, start_m: f32, end_m: f32, station: f32) 
             span = total;
         }
         let along = (station - start_m).rem_euclid(total);
-        (along <= span).then(|| along / span)
+        (along <= span).then_some(along / span)
     } else {
         let span = end_m - start_m;
         if span <= 0.0 {
             return None;
         }
         let along = station - start_m;
-        (0.0..=span).contains(&along).then(|| along / span)
+        (0.0..=span).contains(&along).then_some(along / span)
     }
 }
 
