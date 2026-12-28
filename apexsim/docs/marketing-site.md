@@ -84,7 +84,10 @@ Three kinds of content, refreshed three ways:
 - **Media** (`site/media.yml`): each picture's source file in the repo and how
   to cut it (`width`, `aspect`, `focus`), encoded to WebP.
   `docs/assets/manifest.json` records the hash of each picture's source, which
-  is what `--check` compares (two WebP encoders need not agree on bytes). An
+  is what `--check` compares (two WebP encoders need not agree on bytes).
+  A source that is a Git LFS pointer counts by the SHA-256 it names, so the CI
+  job checks out without LFS and downloads none; encoding a picture needs the
+  real file (`git lfs pull`). An
   entry's `zoom: px` adds `<name>-zoom.webp`, the uncropped frame, which a
   click opens in a `<dialog>` (`site.js`: any `img[data-zoom]`). Car pictures
   are the Blender previews, `apexsim-content/props/_preview/cars/<folder>_hero.png`

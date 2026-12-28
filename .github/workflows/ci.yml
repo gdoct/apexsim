@@ -189,12 +189,11 @@ jobs:
       run:
         working-directory: apexsim
     steps:
+      # No `lfs: true`: every run would spend the repository's LFS bandwidth.
       # The page's pictures are cut from LFS files (the car renders, the
-      # liveries, the splash); manifest.json holds the hash of the real
-      # bytes, so a checkout of the pointer files can never match it.
+      # liveries, the splash), but --check only compares their SHA-256 with
+      # manifest.json, and an LFS pointer file names that hash.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          lfs: true
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:

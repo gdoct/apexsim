@@ -1,10 +1,14 @@
 """The marketing page's generator: python -m unittest discover -s scripts/site/tests"""
 
+import contextlib
+import hashlib
+import io
 import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import jinja2
 
@@ -114,6 +118,57 @@ class ZoomTest(unittest.TestCase):
         self.assertEqual(plan["sheet-zoom.webp"]["src"], src)
         self.assertEqual(plan["sheet-zoom.webp"]["params"], {"width": 1440, "quality": build_site.ZOOM_QUALITY})
         self.assertNotIn("plain-zoom.webp", plan)
+
+
+def lfs_pointer(data: bytes) -> bytes:
+    """What git checks out for `data` when the LFS files are not fetched."""
+    return (f"version https://git-lfs.github.com/spec/v1\noid sha256:{hashlib.sha256(data).hexdigest()}\n"
+            f"size {len(data)}\n").encode("ascii")
+
+
+class SourceCheckTest(unittest.TestCase):
+    """`--check` on a site of one picture, its source as LFS leaves it or real."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        repo = Path(folder.name)
+        self.src = repo / "car.png"
+        self.src.write_bytes(b"the first render")
+        assets = repo / "docs" / "assets"
+        assets.mkdir(parents=True)
+        (assets / "car.webp").write_bytes(b"the encoded picture")
+        plan = {"car.webp": {"src": "car.png", "params": {"width": 800}}}
+        patch = mock.patch.multiple(build_site, REPO=repo, OUT=repo / "docs", ASSETS=assets,
+                                    render=lambda: ({}, plan, []), stale_report=lambda: [])
+        patch.start()
+        self.addCleanup(patch.stop)
+        # The site as it was built and committed: from the real picture.
+        (assets / "manifest.json").write_text(build_site.manifest_text(build_site.manifest_for(plan)),
+                                              encoding="utf-8")
+
+    def check(self) -> tuple[int, str]:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            return build_site.check(), out.getvalue()
+
+    def test_an_unchanged_source_passes_as_a_file_and_as_a_pointer(self):
+        self.assertEqual(self.check()[0], 0)
+        self.src.write_bytes(lfs_pointer(b"the first render"))
+        self.assertEqual(self.check()[0], 0)
+        self.src.write_bytes(lfs_pointer(b"the first render").replace(b"\n", b"\r\n"))
+        self.assertEqual(self.check()[0], 0)
+
+    def test_a_source_changed_without_a_rebuild_fails_as_a_file_and_as_a_pointer(self):
+        for changed in (b"a second render", lfs_pointer(b"a second render")):
+            self.src.write_bytes(changed)
+            code, out = self.check()
+            self.assertEqual(code, 1)
+            self.assertIn("docs/assets/manifest.json is out of date", out)
+
+    def test_a_pointer_is_never_encoded(self):
+        self.src.write_bytes(lfs_pointer(b"the first render"))
+        with self.assertRaisesRegex(build_site.SiteError, "git lfs pull"):
+            build_site.encode(self.src, self.src.with_suffix(".webp"))
 
 
 class RepoTest(unittest.TestCase):
