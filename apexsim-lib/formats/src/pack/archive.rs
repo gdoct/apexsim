@@ -130,7 +130,7 @@ pub fn read(path: &Path) -> Result<(PackManifest, PackFiles), PackError> {
     let mut total = 0u64;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
-        let name = entry.name().to_string();
+        let name = entry.name()?.into_owned();
         if name == MANIFEST_NAME || entry.is_dir() {
             continue;
         }

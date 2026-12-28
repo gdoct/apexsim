@@ -6229,7 +6229,7 @@ impl GameSession {
         let (laps, seconds) = self.stint_of(state, total_m);
         let by_laps = (rules.max_stint_laps > 0).then_some(rules.max_stint_laps as f32 - laps);
         let by_time = (rules.max_stint_minutes > 0)
-            .then(|| (rules.max_stint_minutes as f32 * 60.0 - seconds) / lap_s);
+            .then_some((rules.max_stint_minutes as f32 * 60.0 - seconds) / lap_s);
         let (tick, rate) = (self.session.current_tick, self.tick_rate_hz as f32);
         let by_driver = self.crew_of(&state.player_id).and_then(|crew| {
             crew.can_hand_on(rules, tick, rate)
@@ -7952,7 +7952,7 @@ impl GameSession {
             })
             .filter_map(treaded)
             .fold((0u32, 0u32), |(t, n), on| (t + on as u32, n + 1));
-        let field_treaded = (running > 0).then(|| on_treaded as f32 / running as f32);
+        let field_treaded = (running > 0).then_some(on_treaded as f32 / running as f32);
         let (aggressiveness, roll, snow_roll) = match self.ai_profiles.get(&state.player_id) {
             Some(profile) => {
                 let (hi, lo) = state.player_id.as_u64_pair();
