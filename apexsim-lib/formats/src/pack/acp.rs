@@ -425,7 +425,7 @@ pub fn read(path: &std::path::Path) -> Result<Acp, AcpError> {
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().to_string();
+        let name = entry.name().map_err(|e| fail(&e))?.into_owned();
         let size = entry.size();
         if size > super::MAX_ENTRY_BYTES {
             return Err(fail(&format!("{name}: larger than a pack's file may be")));
