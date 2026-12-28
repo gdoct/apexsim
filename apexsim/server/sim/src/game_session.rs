@@ -6229,7 +6229,7 @@ impl GameSession {
         let (laps, seconds) = self.stint_of(state, total_m);
         let by_laps = (rules.max_stint_laps > 0).then_some(rules.max_stint_laps as f32 - laps);
         let by_time = (rules.max_stint_minutes > 0)
-            .then(|| (rules.max_stint_minutes as f32 * 60.0 - seconds) / lap_s);
+            .then_some((rules.max_stint_minutes as f32 * 60.0 - seconds) / lap_s);
         let (tick, rate) = (self.session.current_tick, self.tick_rate_hz as f32);
         let by_driver = self.crew_of(&state.player_id).and_then(|crew| {
             crew.can_hand_on(rules, tick, rate)
