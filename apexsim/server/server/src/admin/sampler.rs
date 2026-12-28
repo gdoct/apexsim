@@ -200,7 +200,7 @@ mod process {
         // SAFETY: as above; `cb` tells the API the struct's size.
         let ok =
             unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-        (ok != 0).then(|| counters.working_set_size as f64 / 1048576.0)
+        (ok != 0).then_some(counters.working_set_size as f64 / 1048576.0)
     }
 
     #[cfg(target_os = "linux")]

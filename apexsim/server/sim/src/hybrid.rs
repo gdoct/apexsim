@@ -131,7 +131,7 @@ impl Straights {
     /// of the lap's longest; `None` for a point off the profile.
     pub fn share_at(&self, here: usize) -> Option<f32> {
         let run = *self.run_m.get(here)?;
-        (self.longest_m > 0.0).then(|| run / self.longest_m)
+        (self.longest_m > 0.0).then_some(run / self.longest_m)
     }
 }
 

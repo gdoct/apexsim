@@ -7952,7 +7952,7 @@ impl GameSession {
             })
             .filter_map(treaded)
             .fold((0u32, 0u32), |(t, n), on| (t + on as u32, n + 1));
-        let field_treaded = (running > 0).then(|| on_treaded as f32 / running as f32);
+        let field_treaded = (running > 0).then_some(on_treaded as f32 / running as f32);
         let (aggressiveness, roll, snow_roll) = match self.ai_profiles.get(&state.player_id) {
             Some(profile) => {
                 let (hi, lo) = state.player_id.as_u64_pair();
