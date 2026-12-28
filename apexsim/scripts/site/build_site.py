@@ -30,7 +30,9 @@ the way it has to be:
 docs/ is committed, because Pages serves it from the branch. `--check`
 renders everything in memory and compares: the text files byte for byte
 (carriage returns aside), the pictures by their source hashes, since two
-WebP encoders need not agree on the bytes.
+WebP encoders need not agree on the bytes. A source that is a Git LFS
+pointer counts by the hash it names, so `--check` runs on a checkout without
+the LFS files; encoding a picture needs its real source.
 
 Needs Python 3.11+, PyYAML, Jinja2 and Pillow.
 """
@@ -104,8 +106,20 @@ def attr(value) -> str:
     return text.replace('"', "&quot;")
 
 
+def lfs_oid(data: bytes) -> str | None:
+    """The SHA-256 a Git LFS pointer file names, or None for any other file."""
+    if len(data) >= 1024 or not data.startswith(b"version https://git-lfs.github.com/spec/v1"):
+        return None
+    found = re.search(rb"^oid sha256:([0-9a-f]{64})\r?$", data, re.MULTILINE)
+    return found.group(1).decode("ascii") if found else None
+
+
 def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    """The hash of a file's real bytes. A checkout without the LFS files has
+    a pointer in their place, which names that same hash: so `--check` never
+    needs the files themselves."""
+    data = path.read_bytes()
+    return lfs_oid(data) or hashlib.sha256(data).hexdigest()
 
 
 def load_yaml(path: Path):
@@ -152,6 +166,8 @@ def image_plan(media: dict, car_list: list[dict]) -> tuple[dict[str, dict], dict
 def encode(src: Path, out: Path, width=None, aspect=None, focus=(0.5, 0.5), quality=82):
     from PIL import Image
 
+    if lfs_oid(src.read_bytes()):
+        raise SiteError(f"{src} is a Git LFS pointer, not the picture: run `git lfs pull` for it before building")
     with Image.open(src) as opened:
         image = opened.convert("RGB")
     if aspect:
